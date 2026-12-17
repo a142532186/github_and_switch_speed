@@ -1,0 +1,26 @@
+# Qt / MinGW build artifacts
+build-*/
+debug/
+release/
+*.o
+*.obj
+*.exe
+*.dll
+Makefile
+Makefile.Debug
+Makefile.Release
+.qmake.stash
+moc_*.cpp
+moc_predefs.h
+ui_*.h
+qrc_*.cpp
+object_script.*
+
+# Qt Creator user settings
+*.pro.user
+*.pro.user.*
+
+# Runtime generated data / local config
+speed_config.json
+data/
+*.log

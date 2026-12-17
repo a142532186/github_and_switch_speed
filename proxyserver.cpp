@@ -1,0 +1,554 @@
+#include "proxyserver.h"
+#include "socks5.h"
+#include <QHostAddress>
+#include <QUrl>
+#include <QTimer>
+#include <QDateTime>
+
+ProxyServer::ProxyServer(QObject *parent) : QObject(parent)
+{
+    m_server = new QTcpServer(this);
+    connect(m_server, &QTcpServer::newConnection, this, &ProxyServer::onNewConnection);
+}
+
+ProxyServer::~ProxyServer()
+{
+    stop();
+}
+
+void ProxyServer::setNodes(const QList<Node> &nodes, int activeIndex)
+{
+    m_nodes = nodes;
+    if (activeIndex >= 0 && activeIndex < m_nodes.size())
+        m_activeIndex = activeIndex;
+    else
+        m_activeIndex = 0;
+}
+
+void ProxyServer::setActiveIndex(int index)
+{
+    if (index >= 0 && index < m_nodes.size())
+        m_activeIndex = index;
+}
+
+void ProxyServer::setDomains(const QStringList &domains)
+{
+    m_domains = domains;
+}
+
+bool ProxyServer::start(quint16 port, QString *error)
+{
+    stop();
+    if (!m_server->listen(QHostAddress::LocalHost, port)) {
+        if (error)
+            *error = m_server->errorString();
+        return false;
+    }
+    m_port = m_server->serverPort();
+    return true;
+}
+
+void ProxyServer::stop()
+{
+    if (m_server->isListening())
+        m_server->close();
+    QList<int> ids = m_conns.keys();
+    for (int id : ids)
+        closeConn(id, false, "服务停止");
+}
+
+ProxyServer::Stats ProxyServer::stats() const
+{
+    Stats s;
+    s.bytesUp = m_bytesUp;
+    s.bytesDown = m_bytesDown;
+    s.requests = m_requests;
+    s.failed = m_failed;
+    s.active = m_conns.size();
+    return s;
+}
+
+void ProxyServer::resetStats()
+{
+    m_bytesUp = 0;
+    m_bytesDown = 0;
+    m_requests = 0;
+    m_failed = 0;
+}
+
+void ProxyServer::onNewConnection()
+{
+    while (m_server->hasPendingConnections()) {
+        QTcpSocket *client = m_server->nextPendingConnection();
+        Conn *c = new Conn;
+        c->id = m_nextId++;
+        c->client = client;
+        int id = c->id;
+        m_conns.insert(id, c);
+
+        connect(client, &QTcpSocket::readyRead, this, [this, id]() { onClientData(id); });
+        connect(client, &QTcpSocket::disconnected, this, [this, id]() { closeConn(id, false, "客户端关闭"); });
+    }
+}
+
+void ProxyServer::onClientData(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->client)
+        return;
+    QByteArray data = c->client->readAll();
+    if (data.isEmpty())
+        return;
+
+    if (c->connected) {
+        if (c->up) {
+            c->up->write(data);
+            c->up->flush();
+        }
+        if (!c->gotUpData && c->replayBuf.size() < 512 * 1024)
+            c->replayBuf.append(data);
+        c->upBytes += (quint64)data.size();
+        m_bytesUp += (quint64)data.size();
+        return;
+    }
+
+    if (!c->headerDone) {
+        c->buf += data;
+        int idx = c->buf.indexOf("\r\n\r\n");
+        if (idx < 0) {
+            if (c->buf.size() > 65536)
+                refuse(id, "请求头过长");
+            return;
+        }
+        c->pendingToUp = c->buf.mid(idx + 4);
+        parseHeader(id);
+    } else {
+        c->pendingToUp += data;
+    }
+}
+
+void ProxyServer::parseHeader(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+
+    int idx = c->buf.indexOf("\r\n\r\n");
+    QByteArray head = c->buf.left(idx);
+    c->buf.clear();
+
+    int eol = head.indexOf("\r\n");
+    QByteArray first = (eol >= 0) ? head.left(eol) : head;
+    QByteArray rest = (eol >= 0) ? head.mid(eol + 2) : QByteArray();
+
+    QList<QByteArray> parts = first.split(' ');
+    if (parts.size() < 3) {
+        refuse(id, "请求行格式错误");
+        return;
+    }
+
+    QString method = QString::fromLatin1(parts.at(0)).toUpper();
+    QString target = QString::fromLatin1(parts.at(1));
+    c->type = method;
+    c->headerDone = true;
+    ++m_requests;
+
+    if (method == "CONNECT") {
+        int p = target.lastIndexOf(':');
+        if (p <= 0) {
+            refuse(id, "CONNECT 目标格式错误");
+            return;
+        }
+        c->host = target.left(p);
+        c->port = target.mid(p + 1).toUShort();
+        if (c->port == 0) {
+            refuse(id, "目标端口无效");
+            return;
+        }
+    } else {
+        QUrl u(target);
+        if (!u.isValid() || u.host().isEmpty()) {
+            refuse(id, "仅支持代理 HTTP / HTTPS 请求");
+            return;
+        }
+        c->host = u.host();
+        c->port = (quint16)u.port(80);
+        QString rel = u.path();
+        if (rel.isEmpty())
+            rel = "/";
+        if (u.hasQuery())
+            rel += "?" + u.query(QUrl::FullyEncoded);
+        c->requestToUpstream = method.toLatin1() + " " + rel.toUtf8() + " HTTP/1.1\r\n"
+                               + rest + "\r\n\r\n";
+    }
+
+    if (!domainMatched(c->host)) {
+        connectDirect(id);
+        return;
+    }
+
+    int nodeIdx = pickNode(c);
+    if (nodeIdx < 0)
+        connectDirect(id);
+    else
+        connectViaNode(id, nodeIdx);
+}
+
+int ProxyServer::pickNode(Conn *c)
+{
+    int n = m_nodes.size();
+    if (n == 0)
+        return -1;
+    /* 先尝试当前节点，失败后依次尝试其它启用节点 */
+    for (int k = 0; k < n; ++k) {
+        int i = (m_activeIndex + k) % n;
+        if (i < 0 || i >= n)
+            continue;
+        const Node &nd = m_nodes.at(i);
+        if (nd.host.isEmpty() || nd.port == 0)
+            continue;
+        if (c->triedNodes.contains(i))
+            continue;
+        c->triedNodes.append(i);
+        return i;
+    }
+    return -1;
+}
+
+void ProxyServer::connectViaNode(int id, int nodeIndex)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+    if (nodeIndex < 0 || nodeIndex >= m_nodes.size()) {
+        connectDirect(id);
+        return;
+    }
+
+    Node nd = m_nodes.at(nodeIndex);
+    QString nodeName = nd.name.isEmpty() ? nd.host : nd.name;
+    c->nodeName = nodeName;
+
+    Socks5Connector *sc = Socks5Connector::connectTo(nd.host, nd.port, nd.user, nd.pass,
+                                                      c->host, c->port, this);
+
+    connect(sc, &Socks5Connector::ready, this, [this, id](QTcpSocket *sock, const QByteArray &early) {
+        if (!m_conns.contains(id)) {
+            sock->abort();
+            sock->deleteLater();
+            return;
+        }
+        establish(id, sock, early);
+    });
+
+    connect(sc, &Socks5Connector::failed, this, [this, id, nodeIndex, nd, nodeName](const QString &reason) {
+        Conn *cc = m_conns.value(id);
+        if (!cc)
+            return;
+        int next = pickNode(cc);
+        if (next >= 0) {
+            QString nextName = m_nodes.at(next).name.isEmpty() ? m_nodes.at(next).host
+                                                               : m_nodes.at(next).name;
+            m_activeIndex = next;
+            emit failover(next, nextName, QString("节点 %1 连接失败: %2").arg(nodeName, reason));
+            connectViaNode(id, next);
+        } else if (cc->retries < 1) {
+            /* 单节点偶发抖动时对同一节点重试，避免整个请求直接失败 */
+            ++cc->retries;
+            cc->triedNodes.clear();
+            emit logMessage(QString("节点 %1 握手失败(%2)，第 %3 次重试")
+                            .arg(nodeName, reason).arg(cc->retries));
+            QTimer::singleShot(150, this, [this, id]() {
+                Conn *c2 = m_conns.value(id);
+                if (!c2)
+                    return;
+                int ni = pickNode(c2);
+                if (ni >= 0)
+                    connectViaNode(id, ni);
+                else
+                    closeConn(id, true, "没有可用节点");
+            });
+        } else {
+            /* 只要客户端还没收到任何远端字节，都可以透明切到直连并重放已缓存的数据 */
+            if (!cc->gotUpData) {
+                emit logMessage(QString("节点 %1 多次握手失败，切换直连: %2").arg(nodeName, cc->host));
+                connectDirect(id);
+            } else {
+                closeConn(id, true, QString("节点 %1 连接失败: %2").arg(nodeName, reason));
+            }
+        }
+    });
+}
+
+void ProxyServer::connectDirect(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+    c->nodeName = "直连";
+
+    QTcpSocket *up = new QTcpSocket(this);
+    c->up = up;
+
+    connect(up, &QTcpSocket::connected, this, [this, id]() {
+        Conn *cc = m_conns.value(id);
+        if (!cc || cc->up != sender())
+            return;
+        establish(id, cc->up, QByteArray());
+    });
+    connect(up, QOverload<QAbstractSocket::SocketError>::of(&QAbstractSocket::error),
+            this, [this, id](QAbstractSocket::SocketError) {
+        Conn *cc = m_conns.value(id);
+        if (!cc)
+            return;
+        QString es = cc->up ? cc->up->errorString() : QString("连接失败");
+        closeConn(id, true, "直连目标失败: " + es);
+    });
+
+    up->connectToHost(c->host, c->port);
+}
+
+void ProxyServer::establish(int id, QTcpSocket *up, const QByteArray &earlyData)
+{
+    Conn *c = m_conns.value(id);
+    if (!c) {
+        if (up) {
+            up->abort();
+            up->deleteLater();
+        }
+        return;
+    }
+
+    c->up = up;
+    if (!up)
+        return;
+    up->setParent(this);
+
+    connect(up, &QTcpSocket::readyRead, this, [this, id]() { onUpstreamData(id); });
+    connect(up, &QTcpSocket::disconnected, this, [this, id]() { onUpstreamDisconnected(id); });
+
+    if (c->type == "CONNECT") {
+        if (!c->tunnelEstablished) {
+            c->client->write("HTTP/1.1 200 Connection Established\r\n"
+                             "Proxy-agent: SpeedQt/1.0\r\n\r\n");
+            c->tunnelEstablished = true;
+        }
+    } else {
+        if (!c->tunnelEstablished) {
+            up->write(c->requestToUpstream);
+            c->replayBuf += c->requestToUpstream;
+            c->tunnelEstablished = true;
+        }
+    }
+
+    if (!earlyData.isEmpty()) {
+        c->client->write(earlyData);
+        c->downBytes += (quint64)earlyData.size();
+        m_bytesDown += (quint64)earlyData.size();
+        c->gotUpData = true;
+        c->replayBuf.clear();
+    }
+    if (!c->pendingToUp.isEmpty()) {
+        c->replayBuf += c->pendingToUp;
+        c->upBytes += (quint64)c->pendingToUp.size();
+        m_bytesUp += (quint64)c->pendingToUp.size();
+        c->pendingToUp.clear();
+    }
+    if (!c->gotUpData && !c->replayBuf.isEmpty()) {
+        up->write(c->replayBuf);
+        up->flush();
+    }
+    if (up->bytesAvailable() > 0) {
+        QByteArray d = up->readAll();
+        c->client->write(d);
+        c->downBytes += (quint64)d.size();
+        m_bytesDown += (quint64)d.size();
+        c->gotUpData = true;
+        c->replayBuf.clear();
+    }
+
+    c->connected = true;
+    if (c->nodeName != "直连" && !c->gotUpData)
+        armResponseTimer(id);      // 节点建立隧道后 1.5 秒内无任何回包即判定假连通
+    emit connectionOpened(id, c->host, c->port, c->nodeName, c->type);
+}
+
+void ProxyServer::onUpstreamData(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->up || !c->client)
+        return;
+    QByteArray d = c->up->readAll();
+    if (d.isEmpty())
+        return;
+    c->client->write(d);
+    c->downBytes += (quint64)d.size();
+    m_bytesDown += (quint64)d.size();
+    if (!c->gotUpData) {
+        c->gotUpData = true;
+        c->replayBuf.clear();
+    }
+}
+
+void ProxyServer::armResponseTimer(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+    const quint64 gen = ++c->respGen;
+    QTimer::singleShot(1000, this, [this, id, gen]() { onResponseTimeout(id, gen); });
+}
+
+void ProxyServer::onResponseTimeout(int id, quint64 gen)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || c->respGen != gen || c->gotUpData || c->nodeName == "直连" || !c->tunnelEstablished)
+        return;
+    if (c->replayBuf.isEmpty()) {
+        /* 客户端还没发出任何数据（例如浏览器刚拿到 200），继续等 */
+        armResponseTimer(id);
+        return;
+    }
+
+    /* SOCKS5 握手成功但节点不回包：这是“假连通”，继续等只会让浏览器卡死。
+     * 先对同一节点快速重试（最多 2 次），仍无响应再透明切直连重放缓存数据。 */
+    QTcpSocket *old = c->up;
+    c->up = nullptr;
+    c->connected = false;
+    if (old) {
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
+    }
+    if (c->tunnelRetries < 2) {
+        ++c->tunnelRetries;
+        c->triedNodes.clear();
+        int ni = pickNode(c);
+        if (ni >= 0) {
+            emit logMessage(QString("节点隧道 1 秒无回包，重试 %1/2: %2").arg(c->tunnelRetries).arg(c->host));
+            connectViaNode(id, ni);
+            return;
+        }
+    }
+    emit logMessage(QString("节点隧道多次无回包，切换直连: %1").arg(c->host));
+    connectDirect(id);
+}
+
+void ProxyServer::onUpstreamDisconnected(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->up)
+        return;
+    if (sender() && sender() != c->up)
+        return;
+
+    QTcpSocket *old = c->up;
+    c->up = nullptr;
+    c->connected = false;
+    old->disconnect(this);
+    old->abort();
+    old->deleteLater();
+
+    if (!c->gotUpData && c->tunnelEstablished) {
+        /* 远端在返回任何数据前断开：客户端还没收到任何响应字节，
+         * 换一条上游隧道并把缓存的请求数据原样重放，对客户端完全透明。 */
+        if (c->tunnelRetries < 3) {
+            ++c->tunnelRetries;
+            c->triedNodes.clear();
+            int ni = pickNode(c);
+            if (ni >= 0) {
+                emit logMessage(QString("隧道在响应前断开，重连 %1/3: %2").arg(c->tunnelRetries).arg(c->host));
+                connectViaNode(id, ni);
+                return;
+            }
+        }
+        emit logMessage(QString("节点隧道多次断开，切换直连: %1").arg(c->host));
+        connectDirect(id);
+        return;
+    }
+    closeConn(id, false, "远端关闭");
+}
+
+void ProxyServer::refuse(int id, const QString &err)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+    c->refused = true;
+    if (c->client && c->client->state() == QAbstractSocket::ConnectedState) {
+        QByteArray body = err.toUtf8();
+        c->client->write("HTTP/1.1 400 Bad Request\r\n"
+                         "Content-Type: text/plain; charset=utf-8\r\n"
+                         "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                         "Connection: close\r\n\r\n" + body);
+        c->client->flush();
+        c->client->waitForBytesWritten(200);
+    }
+    closeConn(id, true, err);
+}
+
+void ProxyServer::closeConn(int id, bool error, const QString &reason)
+{
+    Conn *c = m_conns.take(id);
+    if (!c)
+        return;
+    if (error)
+        ++m_failed;
+
+    bool wasConnected = c->connected;
+
+    if (c->client) {
+        c->client->disconnect(this);
+        if (c->client->state() == QAbstractSocket::ConnectedState) {
+            if (!wasConnected && error && !c->refused && !c->tunnelEstablished) {
+                QByteArray body = reason.toUtf8();
+                c->client->write("HTTP/1.1 502 Bad Gateway\r\n"
+                                 "Content-Type: text/plain; charset=utf-8\r\n"
+                                 "Content-Length: " + QByteArray::number(body.size()) + "\r\n"
+                                 "Connection: close\r\n\r\n" + body);
+                c->client->flush();
+                c->client->waitForBytesWritten(200);
+            }
+            if (c->client->bytesToWrite() > 0)
+                c->client->waitForBytesWritten(500);
+            c->client->disconnectFromHost();
+        }
+        c->client->deleteLater();
+    }
+    if (c->up) {
+        c->up->disconnect(this);
+        c->up->abort();
+        c->up->deleteLater();
+    }
+
+    quint64 upBytes = c->upBytes;
+    quint64 downBytes = c->downBytes;
+    emit connectionClosed(id, wasConnected ? 2 : 1, upBytes, downBytes, !error, reason);
+    delete c;
+}
+
+bool ProxyServer::domainMatched(const QString &host) const
+{
+    QString h = host.trimmed().toLower();
+    while (h.endsWith('.'))
+        h.chop(1);
+    if (h.isEmpty())
+        return false;
+    if (h == "localhost" || h == "127.0.0.1" || h == "::1")
+        return false;
+    /* 空列表 = 全部走代理 */
+    if (m_domains.isEmpty())
+        return true;
+    for (const QString &raw : m_domains) {
+        QString d = raw.trimmed().toLower();
+        while (d.endsWith('.'))
+            d.chop(1);
+        if (d.startsWith("*."))
+            d = d.mid(2);
+        if (d.isEmpty())
+            continue;
+        if (h == d || h.endsWith("." + d))
+            return true;
+    }
+    return false;
+}
