@@ -101,7 +101,14 @@ void ProxyServer::onClientData(int id)
         return;
 
     if (c->connected) {
-        if (c->up) {
+        if (c->raceMode && !c->raceDecided) {
+            /* 竞速阶段：客户端数据（TLS ClientHello 等）同时发给所有已接通候选，
+             * 并缓存到 replayBuf，供稍后接通的候选补发，保证不丢字节 */
+            for (QTcpSocket *s : c->raceSocks.keys()) {
+                s->write(data);
+                s->flush();
+            }
+        } else if (c->up) {
             c->up->write(data);
             c->up->flush();
         }
@@ -187,6 +194,13 @@ void ProxyServer::parseHeader(int id)
         return;
     }
 
+    /* 任天堂香港官网专用优化：绕过单节点假连通/抖动，节点与直连双路竞速。
+     * GitHub 等其它站点仍沿用原来的节点优先 + 故障切换逻辑。 */
+    if (c->type == "CONNECT" && isNintendoHost(c->host)) {
+        startNintendoRace(id);
+        return;
+    }
+
     int nodeIdx = pickNode(c);
     if (nodeIdx < 0)
         connectDirect(id);
@@ -206,6 +220,9 @@ int ProxyServer::pickNode(Conn *c)
             continue;
         const Node &nd = m_nodes.at(i);
         if (nd.host.isEmpty() || nd.port == 0)
+            continue;
+        /* 公共免费备用节点只用于任天堂站点；GitHub 等站点保持只用原节点，避免被公共代理拖慢 */
+        if (!isNintendoHost(c->host) && nd.name.startsWith(QStringLiteral("公共-")))
             continue;
         if (c->triedNodes.contains(i))
             continue;
@@ -358,6 +375,30 @@ void ProxyServer::establish(int id, QTcpSocket *up, const QByteArray &earlyData)
         up->write(c->replayBuf);
         up->flush();
     }
+    if (!c->gotUpData && c->nodeName == "直连") {
+        /* 直连也可能遇到慢边缘节点长时间不回包：8 秒无首字节自动重试一次，避免浏览器一直等到超时 */
+        const quint64 gen = ++c->respGen;
+        QTimer::singleShot(8000, this, [this, id, gen]() {
+            Conn *cc = m_conns.value(id);
+            if (!cc || cc->respGen != gen || cc->gotUpData || cc->nodeName != "直连")
+                return;
+            QTcpSocket *old = cc->up;
+            cc->up = nullptr;
+            cc->connected = false;
+            if (old) {
+                old->disconnect(this);
+                old->abort();
+                old->deleteLater();
+            }
+            if (cc->directStalls < 1) {
+                ++cc->directStalls;
+                emit logMessage(QString("直连 8 秒无回包，重试一次: %1").arg(cc->host));
+                connectDirect(id);
+            } else {
+                closeConn(id, true, "直连响应超时");
+            }
+        });
+    }
     if (up->bytesAvailable() > 0) {
         QByteArray d = up->readAll();
         c->client->write(d);
@@ -469,6 +510,365 @@ void ProxyServer::onUpstreamDisconnected(int id)
     closeConn(id, false, "远端关闭");
 }
 
+/* ===================== 任天堂香港官网：节点 + 直连双路竞速 ===================== */
+
+bool ProxyServer::isNintendoHost(const QString &host) const
+{
+    QString h = host.trimmed().toLower();
+    while (h.endsWith('.'))
+        h.chop(1);
+    static const char *const suffixes[] = {
+        "nintendo.com", "nintendo.com.hk", "nintendo.net",
+        "nintendo.co.jp", "nintendo.hk", "i3.ytimg.com"
+    };
+    for (const char *suf : suffixes) {
+        QString d = QString::fromLatin1(suf);
+        if (h == d || h.endsWith("." + d))
+            return true;
+    }
+    return false;
+}
+
+void ProxyServer::startNintendoRace(int id)
+{
+    Conn *c = m_conns.value(id);
+    if (!c)
+        return;
+    int nodeIdx = pickNode(c);
+    if (nodeIdx < 0) {
+        connectDirect(id);
+        return;
+    }
+
+    c->raceMode = true;
+    c->raceDecided = false;
+    c->raceDirectStarted = false;
+    const int round = ++c->raceRound;
+    c->racePending = 2;              // 1 个节点候选 + 1 个直连候选
+    c->connected = true;
+    c->tunnelEstablished = true;
+    c->nodeName = "双路竞速";
+
+    /* 先回复浏览器 200，让它立刻发送 TLS ClientHello；后续数据在竞速期间双发/缓存 */
+    if (c->client) {
+        c->client->write("HTTP/1.1 200 Connection Established\r\n"
+                         "Proxy-agent: SpeedQt/3.0\r\n\r\n");
+        c->client->flush();
+    }
+
+    /* 兜底超时：客户端已发数据但 8 秒内两路都没有任何回包，避免无限等待 */
+    QTimer::singleShot(8000, this, [this, id, round]() {
+        Conn *cc = m_conns.value(id);
+        if (!cc || !cc->raceMode || cc->raceDecided || cc->raceRound != round)
+            return;
+        if (!cc->replayBuf.isEmpty()) {
+            emit logMessage(QString("任天堂双路竞速 8 秒无回包，改为纯直连重试: %1").arg(cc->host));
+            fallbackRaceToDirect(id, round);
+        }
+    });
+
+    startRaceNode(id, nodeIdx, round);
+
+    /* 给节点 900ms 先发优势；若节点正常通常已在这段时间内回包，避免直连抢跑后拖慢整条连接。
+     * 若节点提前失败，会在 failed 分支里立即启动直连。 */
+    QTimer::singleShot(900, this, [this, id, round]() {
+        Conn *cc = m_conns.value(id);
+        if (!cc || !cc->raceMode || cc->raceDecided || cc->raceRound != round)
+            return;
+        if (!cc->raceDirectStarted)
+            startRaceDirect(id, round);
+    });
+}
+
+void ProxyServer::startRaceNode(int id, int nodeIndex, int round)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || nodeIndex < 0 || nodeIndex >= m_nodes.size())
+        return;
+    Node nd = m_nodes.at(nodeIndex);
+    QString nodeName = nd.name.isEmpty() ? nd.host : nd.name;
+
+    Socks5Connector *sc = Socks5Connector::connectTo(nd.host, nd.port, nd.user, nd.pass,
+                                                      c->host, c->port, this);
+    c->raceNodeConn = sc;
+
+    connect(sc, &Socks5Connector::ready, this, [this, id, round, nodeName](QTcpSocket *sock, const QByteArray &early) {
+        Conn *cc = m_conns.value(id);
+        if (!cc || !cc->raceMode || cc->raceDecided || cc->raceRound != round) {
+            sock->disconnect(this);
+            sock->abort();
+            sock->deleteLater();
+            return;
+        }
+        cc->raceNodeConn = nullptr;
+        if (cc->racePending > 0)
+            --cc->racePending;
+        addRaceCandidate(id, sock, nodeName, round, early);
+    });
+
+    connect(sc, &Socks5Connector::failed, this, [this, id, round, nodeName](const QString &reason) {
+        Q_UNUSED(nodeName);
+        Q_UNUSED(reason);
+        Conn *cc = m_conns.value(id);
+        if (!cc || !cc->raceMode || cc->raceDecided || cc->raceRound != round)
+            return;
+        cc->raceNodeConn = nullptr;
+        if (cc->racePending > 0)
+            --cc->racePending;
+        /* 节点握手失败时不等待，立刻让直连候选上 */
+        if (!cc->raceDirectStarted)
+            startRaceDirect(id, round);
+        checkRaceFailure(id, round);
+    });
+}
+
+void ProxyServer::startRaceDirect(int id, int round)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || c->raceRound != round || c->raceDirectStarted)
+        return;
+    c->raceDirectStarted = true;
+
+    QTcpSocket *ds = new QTcpSocket(this);
+    c->raceDirectSock = ds;
+
+    connect(ds, &QTcpSocket::connected, this, [this, id, round, ds]() {
+        Conn *cc = m_conns.value(id);
+        if (!cc || cc->raceRound != round || cc->raceDecided) {
+            ds->disconnect(this);
+            ds->abort();
+            ds->deleteLater();
+            return;
+        }
+        if (cc->raceDirectSock == ds)
+            cc->raceDirectSock = nullptr;
+        if (cc->racePending > 0)
+            --cc->racePending;
+        addRaceCandidate(id, ds, QStringLiteral("直连"), round, QByteArray());
+    });
+
+    connect(ds, QOverload<QAbstractSocket::SocketError>::of(&QAbstractSocket::error),
+            this, [this, id, round, ds](QAbstractSocket::SocketError) {
+        Conn *cc = m_conns.value(id);
+        if (!cc || cc->raceRound != round || cc->raceDecided)
+            return;
+        if (cc->raceSocks.contains(ds))
+            return;                  // 已接通后的错误由 onRaceClosed 统一处理
+        if (cc->raceDirectSock == ds) {
+            cc->raceDirectSock = nullptr;
+            if (cc->racePending > 0)
+                --cc->racePending;
+            ds->disconnect(this);
+            ds->abort();
+            ds->deleteLater();
+            checkRaceFailure(id, round);
+        }
+    });
+
+    ds->connectToHost(c->host, c->port);
+}
+
+void ProxyServer::addRaceCandidate(int id, QTcpSocket *sock, const QString &name,
+                                   int round, const QByteArray &earlyData)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || c->raceRound != round) {
+        if (sock) {
+            sock->disconnect(this);
+            sock->abort();
+            sock->deleteLater();
+        }
+        return;
+    }
+
+    sock->setParent(this);
+    c->raceSocks.insert(sock, name);
+    connect(sock, &QTcpSocket::readyRead, this, [this, id, sock]() { onRaceData(id, sock); });
+    connect(sock, &QTcpSocket::disconnected, this, [this, id, sock]() { onRaceClosed(id, sock); });
+
+    if (!earlyData.isEmpty()) {
+        onRaceData(id, sock, earlyData);
+        return;
+    }
+    if (!c->replayBuf.isEmpty()) {
+        sock->write(c->replayBuf);
+        sock->flush();
+    }
+    if (sock->bytesAvailable() > 0)
+        onRaceData(id, sock);
+}
+
+void ProxyServer::onRaceData(int id, QTcpSocket *sock, const QByteArray &firstData)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || !c->raceSocks.contains(sock))
+        return;
+    QString name = c->raceSocks.value(sock);
+    QByteArray d = firstData;
+    if (d.isEmpty())
+        d = sock->readAll();
+    if (d.isEmpty())
+        return;
+    finishRace(id, sock, name, d);
+}
+
+void ProxyServer::onRaceClosed(int id, QTcpSocket *sock)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || !c->raceSocks.contains(sock))
+        return;
+    c->raceSocks.remove(sock);
+    sock->disconnect(this);
+    sock->abort();
+    sock->deleteLater();
+    checkRaceFailure(id, c->raceRound);
+}
+
+void ProxyServer::finishRace(int id, QTcpSocket *winner, const QString &name,
+                             const QByteArray &firstData)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !winner || c->raceDecided)
+        return;
+
+    c->raceDecided = true;
+    c->raceMode = false;
+    c->nodeName = name;
+    c->up = winner;
+    c->raceSocks.remove(winner);
+
+    /* 立刻释放落败路径，避免继续占用带宽/节点连接 */
+    const QList<QTcpSocket *> losers = c->raceSocks.keys();
+    c->raceSocks.clear();
+    for (QTcpSocket *s : losers) {
+        s->disconnect(this);
+        s->abort();
+        s->deleteLater();
+    }
+    if (c->raceNodeConn) {
+        c->raceNodeConn->abort();
+        c->raceNodeConn = nullptr;
+    }
+    if (c->raceDirectSock) {
+        c->raceDirectSock->disconnect(this);
+        c->raceDirectSock->abort();
+        c->raceDirectSock->deleteLater();
+        c->raceDirectSock = nullptr;
+    }
+
+    winner->disconnect(this);
+    winner->setParent(this);
+    connect(winner, &QTcpSocket::readyRead, this, [this, id]() { onUpstreamData(id); });
+    connect(winner, &QTcpSocket::disconnected, this, [this, id]() { onUpstreamDisconnected(id); });
+
+    c->gotUpData = true;
+    c->replayBuf.clear();
+
+    if (c->client) {
+        c->client->write(firstData);
+        c->client->flush();
+    }
+    c->downBytes += (quint64)firstData.size();
+    m_bytesDown += (quint64)firstData.size();
+
+    emit connectionOpened(id, c->host, c->port, name, c->type);
+}
+
+void ProxyServer::fallbackRaceToDirect(int id, int round)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || c->raceRound != round)
+        return;
+
+    /* 若直连候选已经接通（只是还没回包），直接把它提升为正式上游继续等，不要打断已发送的 TLS 握手 */
+    QTcpSocket *directSock = nullptr;
+    for (auto it = c->raceSocks.constBegin(); it != c->raceSocks.constEnd(); ++it) {
+        if (it.value() == QStringLiteral("直连")) {
+            directSock = it.key();
+            break;
+        }
+    }
+
+    c->raceMode = false;
+    c->raceDecided = true;
+    c->raceDirectStarted = false;
+    const QList<QTcpSocket *> socks = c->raceSocks.keys();
+    c->raceSocks.clear();
+    for (QTcpSocket *s : socks) {
+        if (s == directSock)
+            continue;
+        s->disconnect(this);
+        s->abort();
+        s->deleteLater();
+    }
+    if (c->raceNodeConn) {
+        c->raceNodeConn->abort();
+        c->raceNodeConn = nullptr;
+    }
+    if (c->raceDirectSock) {
+        c->raceDirectSock->disconnect(this);
+        c->raceDirectSock->abort();
+        c->raceDirectSock->deleteLater();
+        c->raceDirectSock = nullptr;
+    }
+
+    if (directSock) {
+        directSock->disconnect(this);
+        directSock->setParent(this);
+        connect(directSock, &QTcpSocket::readyRead, this, [this, id]() { onUpstreamData(id); });
+        connect(directSock, &QTcpSocket::disconnected, this, [this, id]() { onUpstreamDisconnected(id); });
+        c->up = directSock;
+        c->connected = true;
+        c->nodeName = QStringLiteral("直连");
+        emit logMessage(QString("任天堂双路竞速超时，改由已建立的直连继续: %1").arg(c->host));
+        emit connectionOpened(id, c->host, c->port, c->nodeName, c->type);
+        /* 给已提升的直连一个响应看门狗（复用 establish 的 8 秒逻辑由 connectDirect 负责，这里再兜底 10 秒） */
+        const quint64 gen = ++c->respGen;
+        QTimer::singleShot(10000, this, [this, id, gen, directSock]() {
+            Conn *cc = m_conns.value(id);
+            if (!cc || cc->respGen != gen || cc->gotUpData || cc->up != directSock || cc->nodeName != "直连")
+                return;
+            QTcpSocket *old = cc->up;
+            cc->up = nullptr;
+            cc->connected = false;
+            old->disconnect(this);
+            old->abort();
+            old->deleteLater();
+            if (cc->directStalls < 1) {
+                ++cc->directStalls;
+                emit logMessage(QString("直连 10 秒无回包，重试一次: %1").arg(cc->host));
+                connectDirect(id);
+            } else {
+                closeConn(id, true, "直连响应超时");
+            }
+        });
+        return;
+    }
+
+    /* 没有可提升的直连候选：重启一次纯直连，重放已缓存的客户端数据 */
+    if (c->raceRestarts >= 2) {
+        closeConn(id, true, "节点与直连均不可用");
+        return;
+    }
+    ++c->raceRestarts;
+    c->connected = false;
+    c->nodeName = QStringLiteral("直连");
+    emit logMessage(QString("任天堂双路竞速均失败，切换直连重试 %1/2: %2").arg(c->raceRestarts).arg(c->host));
+    /* tunnelEstablished 已为 true（已回过 200），connectDirect -> establish 会重放 replayBuf */
+    connectDirect(id);
+}
+
+void ProxyServer::checkRaceFailure(int id, int round)
+{
+    Conn *c = m_conns.value(id);
+    if (!c || !c->raceMode || c->raceDecided || c->raceRound != round)
+        return;
+    if (c->raceSocks.isEmpty() && c->racePending <= 0) {
+        emit logMessage(QString("任天堂双路竞速均失败，尝试直连重试: %1").arg(c->host));
+        fallbackRaceToDirect(id, round);
+    }
+}
+
 void ProxyServer::refuse(int id, const QString &err)
 {
     Conn *c = m_conns.value(id);
@@ -520,6 +920,23 @@ void ProxyServer::closeConn(int id, bool error, const QString &reason)
         c->up->abort();
         c->up->deleteLater();
     }
+    if (c->raceNodeConn) {
+        c->raceNodeConn->abort();
+        c->raceNodeConn = nullptr;
+    }
+    if (c->raceDirectSock) {
+        c->raceDirectSock->disconnect(this);
+        c->raceDirectSock->abort();
+        c->raceDirectSock->deleteLater();
+        c->raceDirectSock = nullptr;
+    }
+    const QList<QTcpSocket *> raceSocks = c->raceSocks.keys();
+    for (QTcpSocket *s : raceSocks) {
+        s->disconnect(this);
+        s->abort();
+        s->deleteLater();
+    }
+    c->raceSocks.clear();
 
     quint64 upBytes = c->upBytes;
     quint64 downBytes = c->downBytes;

@@ -11,12 +11,13 @@ AppConfig AppConfig::defaults()
     c.localProxyPort = 30912;
     c.pacPort = 30913;
     c.mode = "pac";
-    c.site = "github";
+    /* 默认聚焦香港任天堂官网加速；GitHub 预设仍可在“加速站点”下拉框一键切换 */
+    c.site = "nintendo";
     c.gitProxy = false;
     c.csvRecord = false;
     c.activeNode = 0;
     c.importUrl = "https://shanyouoss.oss-cn-beijing.aliyuncs.com/302/github.json";
-    c.speedTestUrl = "https://codeload.github.com/BurntSushi/ripgrep/tar.gz/refs/tags/14.1.1";
+    c.speedTestUrl = "https://www.nintendo.com.hk/hk/assets/css/main.css";
 
     /* 默认节点：取自 GitHubPP 的远程配置 */
     ProxyNode n;
@@ -28,13 +29,35 @@ AppConfig AppConfig::defaults()
     n.enabled = true;
     c.nodes.append(n);
 
-    c.domains << "github.com"
-              << "github.githubassets.com"
-              << "githubusercontent.com"
-              << "github.io"
-              << "codeload.github.com"
-              << "hub.docker.com"
-              << "arkoselabs.com";
+    /* 公共备用节点：联网筛选出的可用 SOCKS5（无认证）。
+     * 优点是完全免费、无需登录；缺点是公共代理带宽有限且可能随时失效，
+     * 仅作为备用线路，日常优先使用原付费节点/直连竞速。 */
+    ProxyNode pub1;
+    pub1.name = "公共-越南01";
+    pub1.host = "180.93.202.202";
+    pub1.port = 1080;
+    pub1.enabled = true;
+    c.nodes.append(pub1);
+
+    ProxyNode pub2;
+    pub2.name = "公共-韩国01";
+    pub2.host = "121.169.46.116";
+    pub2.port = 1090;
+    pub2.enabled = true;
+    c.nodes.append(pub2);
+
+    ProxyNode pub3;
+    pub3.name = "公共-香港01";
+    pub3.host = "103.106.191.252";
+    pub3.port = 1080;
+    pub3.enabled = true;
+    c.nodes.append(pub3);
+
+    c.domains << "nintendo.com"
+              << "nintendo.com.hk"
+              << "nintendo.net"
+              << "nintendo.co.jp"
+              << "i3.ytimg.com";
     return c;
 }
 

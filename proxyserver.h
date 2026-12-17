@@ -5,9 +5,13 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QMap>
+#include <QHash>
 #include <QList>
+#include <QPointer>
 #include <QStringList>
 #include <QAbstractSocket>
+
+class Socks5Connector;
 
 /* 本地 HTTP 代理（支持 CONNECT 隧道与普通 HTTP 转发）
  * 命中域名规则的请求经 SOCKS5 节点转发（带故障切换），未命中的直接连接目标 */
@@ -84,6 +88,17 @@ private:
         bool gotUpData = false;          // 是否已收到远端首个字节
         QByteArray replayBuf;            // 收到远端数据前缓存的客户端数据，用于隧道重连重放
         quint64 respGen = 0;             // 响应超时计时器代号
+        /* 任天堂香港官网“节点 + 直连”双路竞速状态 */
+        bool raceMode = false;           // 竞速进行中
+        bool raceDecided = false;        // 已选出胜者
+        bool raceDirectStarted = false;
+        int raceRound = 0;               // 竞速轮次，用于丢弃过期回调
+        int racePending = 0;             // 仍在连接中的候选数量
+        int raceRestarts = 0;            // 双路均失败后重启直连的次数
+        int directStalls = 0;            // 直连无首字节重试次数
+        QHash<QTcpSocket *, QString> raceSocks;  // 已接通但尚未返回数据的候选
+        QPointer<Socks5Connector> raceNodeConn;
+        QTcpSocket *raceDirectSock = nullptr;
     };
 
     void onClientData(int id);
@@ -99,6 +114,19 @@ private:
     void closeConn(int id, bool error, const QString &reason);
     int pickNode(Conn *c);
     bool domainMatched(const QString &host) const;
+    bool isNintendoHost(const QString &host) const;
+
+    /* 任天堂站点专用：节点与直连同时建链，谁先返回上游字节谁生效 */
+    void startNintendoRace(int id);
+    void startRaceNode(int id, int nodeIndex, int round);
+    void startRaceDirect(int id, int round);
+    void addRaceCandidate(int id, QTcpSocket *sock, const QString &name,
+                          int round, const QByteArray &earlyData);
+    void onRaceData(int id, QTcpSocket *sock, const QByteArray &firstData = QByteArray());
+    void onRaceClosed(int id, QTcpSocket *sock);
+    void finishRace(int id, QTcpSocket *winner, const QString &name, const QByteArray &firstData);
+    void checkRaceFailure(int id, int round);
+    void fallbackRaceToDirect(int id, int round);
 
     QTcpServer *m_server = nullptr;
     quint16 m_port = 0;
