@@ -552,7 +552,7 @@ void ProxyServer::startNintendoRace(int id)
     /* 先回复浏览器 200，让它立刻发送 TLS ClientHello；后续数据在竞速期间双发/缓存 */
     if (c->client) {
         c->client->write("HTTP/1.1 200 Connection Established\r\n"
-                         "Proxy-agent: SpeedQt/3.0\r\n\r\n");
+                         "Proxy-agent: SpeedQt/4.0\r\n\r\n");
         c->client->flush();
     }
 

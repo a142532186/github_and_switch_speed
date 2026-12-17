@@ -122,7 +122,7 @@ QFrame *Dialog::makeCard(const QString &title, QLabel **valueOut, const QString 
 
 void Dialog::setupUi()
 {
-    setWindowTitle("网络加速上位机 · Speed Qt");
+    setWindowTitle("网络加速上位机 · Speed Qt V4");
     resize(1280, 880);
     setMinimumSize(1060, 720);
 
@@ -164,7 +164,7 @@ void Dialog::setupUi()
     QHBoxLayout *head = new QHBoxLayout;
     QLabel *title = new QLabel("网络加速上位机");
     title->setStyleSheet("font-size: 21px; font-weight: 700; color: #0f172a;");
-    QLabel *subtitle = new QLabel("SOCKS5 节点中转 · 本地 HTTP 代理 · PAC 智能分流 · GitHub / 任天堂香港加速");
+    QLabel *subtitle = new QLabel("SOCKS5 节点中转 · 本地 HTTP 代理 · PAC 智能分流 / 全局 HTTP(S) · GitHub / 任天堂香港加速");
     subtitle->setStyleSheet("color: #7b8794; font-size: 12px;");
     QVBoxLayout *titleLay = new QVBoxLayout;
     titleLay->setSpacing(1);
@@ -200,12 +200,18 @@ void Dialog::setupUi()
             this, &Dialog::onSiteComboChanged);
 
     m_modeCombo = new QComboBox;
-    m_modeCombo->addItem("PAC 智能模式（仅加速列表域名）");
-    m_modeCombo->addItem("全局代理模式（全部系统流量）");
+    m_modeCombo->addItem("PAC 智能模式（仅代理列表域名，推荐）", "pac");
+    m_modeCombo->addItem("全局 HTTP/HTTPS 代理（所有网站经本机）", "global");
+    m_modeCombo->setToolTip(
+        "PAC 智能模式：只有域名列表内的站点走本机代理，其他网站直接连接。\n"
+        "全局 HTTP/HTTPS 代理：设置 Windows 系统 HTTP/HTTPS 代理，所有网站的浏览器 HTTP/HTTPS 流量先经本机；\n"
+        "列表内域名走节点/双路竞速，列表外域名由本机直连放行。仅支持 HTTP/HTTPS，不接管 UDP、游戏机或自带网络栈的程序，不是 VPN。");
     m_nodeCombo = new QComboBox;
     m_nodeCombo->setMinimumWidth(220);
     connect(m_nodeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &Dialog::onNodeComboChanged);
+    connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { updateModeHint(); });
 
     m_gitCheck = new QCheckBox("同时设置 Git 命令行代理");
     m_csvCheck = new QCheckBox("记录 CSV 流量日志");
@@ -225,6 +231,11 @@ void Dialog::setupUi()
     m_portHint = new QLabel;
     m_portHint->setStyleSheet("color: #7b8794; font-size: 12px;");
     root->addWidget(m_portHint);
+
+    m_modeHint = new QLabel;
+    m_modeHint->setWordWrap(true);
+    m_modeHint->setStyleSheet("color: #475569; background: #f1f5fb; border: 1px solid #dbe4f0; border-radius: 6px; padding: 6px 10px; font-size: 12px;");
+    root->addWidget(m_modeHint);
 
     /* ---------- KPI 卡片 ---------- */
     QHBoxLayout *kpiLay = new QHBoxLayout;
@@ -555,6 +566,7 @@ void Dialog::buildLogTab()
 void Dialog::loadConfigToUi()
 {
     m_modeCombo->setCurrentIndex(m_cfg.mode == "global" ? 1 : 0);
+    updateModeHint();
     m_gitCheck->setChecked(m_cfg.gitProxy);
     m_csvCheck->setChecked(m_cfg.csvRecord);
     m_speedUrlEdit->setText(m_cfg.speedTestUrl);
@@ -564,6 +576,21 @@ void Dialog::loadConfigToUi()
     rebuildNodeCombo();
     m_portHint->setText(QString("本地代理 127.0.0.1:%1  ·  PAC 服务 127.0.0.1:%2  ·  配置文件 %3")
                         .arg(m_cfg.localProxyPort).arg(m_cfg.pacPort).arg(m_cfgPath));
+}
+
+void Dialog::updateModeHint()
+{
+    if (!m_modeHint)
+        return;
+    const bool global = (m_modeCombo->currentIndex() == 1);
+    if (global) {
+        m_modeHint->setText("当前为全局 HTTP/HTTPS 代理：所有网站的浏览器 HTTP/HTTPS 请求都会先经过本机 127.0.0.1 代理。"
+                            "只有域名列表内的站点会走加速节点/双路竞速，列表外的网站由本机直连放行；"
+                            "不接管 UDP、游戏机、Switch 或自带网络栈的程序，也不是 VPN，不能单独解锁被屏蔽的网站。");
+    } else {
+        m_modeHint->setText("当前为 PAC 智能模式：Windows 根据 PAC 规则自动分流，只有下方域名列表内的站点走本机代理，"
+                            "其它网站和局域网连接保持直连，推荐日常使用。");
+    }
 }
 
 void Dialog::saveConfigFromUi()
@@ -739,8 +766,12 @@ bool Dialog::startAccel()
                                       .arg(m_cfg.pacPort)
                                       .arg(QDateTime::currentMSecsSinceEpoch()));
     } else {
+        /* 只接管 HTTP/HTTPS 协议：若用单个 "127.0.0.1:port" 会连 FTP/SOCKS 等协议也被指向本地 HTTP 代理，
+         * 容易导致其它程序异常；同时清掉历史 ProxyOverride 旁路规则，确保列表域名不会被绕过。 */
         SystemProxy::setAutoConfigUrl(QString());
-        SystemProxy::setManualProxy(true, QString("127.0.0.1:%1").arg(m_cfg.localProxyPort));
+        SystemProxy::setManualProxy(true,
+            QString("http=127.0.0.1:%1;https=127.0.0.1:%1").arg(m_cfg.localProxyPort),
+            QStringLiteral("localhost;127.*;<local>"));
     }
     SystemProxy::notifySettingsChanged();
 
@@ -769,7 +800,7 @@ bool Dialog::startAccel()
     setUiState(true);
     appendLog(QString("已启动加速 | 节点: %1 | 模式: %2 | 本地代理 127.0.0.1:%3 | 域名规则 %4 条")
               .arg(activeNodeName())
-              .arg(pacMode ? "PAC 智能模式" : "全局代理模式")
+              .arg(pacMode ? "PAC 智能模式" : "全局 HTTP/HTTPS 代理")
               .arg(m_cfg.localProxyPort)
               .arg(m_cfg.domains.size()));
 

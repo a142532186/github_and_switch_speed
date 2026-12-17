@@ -12,13 +12,14 @@ namespace SystemProxy
         QString autoConfigUrl;
         bool proxyEnable = false;
         QString proxyServer;
+        QString proxyOverride;
     };
 
     Snapshot snapshot();
     void restore(const Snapshot &s);
 
     void setAutoConfigUrl(const QString &url);
-    void setManualProxy(bool enable, const QString &server);
+    void setManualProxy(bool enable, const QString &server, const QString &proxyOverride = QString());
     void notifySettingsChanged();
 
     bool gitAvailable();

@@ -103,6 +103,7 @@ private:
     void closeCsv();
     void appendChartSample(double downKBps, double upKBps);
     QString activeNodeName() const;
+    void updateModeHint();
     void testLog(const QString &msg);
 
     /* 配置与状态 */
@@ -123,6 +124,7 @@ private:
     QCheckBox *m_csvCheck = nullptr;
     QLabel *m_badge = nullptr;
     QLabel *m_portHint = nullptr;
+    QLabel *m_modeHint = nullptr;
 
     /* KPI 卡片 */
     QLabel *m_kpiNode = nullptr;

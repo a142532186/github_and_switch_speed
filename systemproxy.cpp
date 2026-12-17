@@ -15,6 +15,7 @@ SystemProxy::Snapshot SystemProxy::snapshot()
     s.autoConfigUrl = reg.value("AutoConfigURL").toString();
     s.proxyEnable = reg.value("ProxyEnable").toInt() != 0;
     s.proxyServer = reg.value("ProxyServer").toString();
+    s.proxyOverride = reg.value("ProxyOverride").toString();
     s.valid = true;
     return s;
 }
@@ -27,6 +28,7 @@ void SystemProxy::restore(const Snapshot &s)
     reg.setValue("AutoConfigURL", s.autoConfigUrl);
     reg.setValue("ProxyEnable", s.proxyEnable ? 1 : 0);
     reg.setValue("ProxyServer", s.proxyServer);
+    reg.setValue("ProxyOverride", s.proxyOverride);
     reg.sync();
     notifySettingsChanged();
 }
@@ -38,12 +40,14 @@ void SystemProxy::setAutoConfigUrl(const QString &url)
     reg.sync();
 }
 
-void SystemProxy::setManualProxy(bool enable, const QString &server)
+void SystemProxy::setManualProxy(bool enable, const QString &server, const QString &proxyOverride)
 {
     QSettings reg(kRegPath, QSettings::NativeFormat);
     reg.setValue("ProxyEnable", enable ? 1 : 0);
     if (!server.isEmpty())
         reg.setValue("ProxyServer", server);
+    if (!proxyOverride.isEmpty())
+        reg.setValue("ProxyOverride", proxyOverride);
     reg.sync();
 }
 
