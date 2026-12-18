@@ -1,5 +1,7 @@
 # 网络加速上位机（Speed Qt）
 
+> 本仓库同时收录另一个独立 Qt 项目：[AIDeploy Studio —— 四合一 AI 桌面工作台（Claude Code / Codex CLI / OpenClaw / Hermes Agent）](AIDeployStudio/README.md)。
+
 把原来的 GitHubPP（Electron 套壳 + 远程 JSON 配置的 SOCKS5 代理）用 Qt 5.14.2 Widgets 重新实现成一台本机上位机，并增加了站点切换、节点管理、故障切换与隧道重试、测速对比、实时流量监控、Git 代理引流、CSV 记录等功能。当前内置 GitHub 源码加速与任天堂香港官网加速两套规则，顶部“加速站点”下拉框一键切换。
 
 ## 一、工程结构
