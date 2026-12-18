@@ -152,3 +152,15 @@ Qt 的 `QNetworkAccessManager` 走 HTTPS 依赖 OpenSSL 运行库，而程序目
 - 新增命令行测试模式：`speed.exe --speedtest [URL]`，无需打开窗口即可依次测试直连和经本地代理两条路径，结果写入 exe 同目录的 `speedtest_result.txt`。
 - 版本号更新为 V5；任天堂节点与双路竞速逻辑保持不变。
 - 实测（`main.css`）：直连约 2.7 MB/s、经本地代理约 2.2 MB/s，两阶段均成功返回数据。
+
+## 十、V6 更新：醒目测速结论 + 测速零残留（2026-12-18）
+
+### 1. 醒目的测速结果
+- 测速页新增大幅结果横幅：
+  - 绿色：加速有效，用大字号显示 `▲ 加速有效  提升 X.XX ×`，同时显示加速 / 直连速率与提升百分比。
+  - 红色：加速未提升（`▼ 加速未提升 X.XX ×`、慢百分比）或任一路径失败（`✕ 测速失败`）。
+- “速度提升”卡片与加速速率数值同步变绿 / 变红，测速过程中为蓝色“测速进行中”。
+
+### 2. 测速不留垃圾文件
+- GUI 测速不创建文件；测速开始、完成、取消和停止加速时会清理程序目录中旧版本遗留的 `speedtest_result.txt` 以及 `speedtest_tmp_*.txt` 临时文件。
+- 命令行 `--speedtest` 改为在测速过程中写 `speedtest_tmp_XXXXXX.txt`（`QTemporaryFile`），测试结束、超时或失败退出前自动删除；同时输出 `RESULT` 与 `SUMMARY verdict=GREEN_UP/RED_DOWN/RED_FAIL ratio=...` 到标准输出。不再留下 `speedtest_result.txt`。

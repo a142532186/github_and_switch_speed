@@ -62,7 +62,7 @@ void SpeedTester::startPhase(const QString &phase)
     }
     QNetworkRequest req(qurl);
     req.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
-    req.setHeader(QNetworkRequest::UserAgentHeader, "SpeedQt/5.0");
+    req.setHeader(QNetworkRequest::UserAgentHeader, "SpeedQt/6.0");
 
     m_clock.restart();
     m_timer->start(15000);

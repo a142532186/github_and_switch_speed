@@ -123,7 +123,7 @@ QFrame *Dialog::makeCard(const QString &title, QLabel **valueOut, const QString 
 
 void Dialog::setupUi()
 {
-    setWindowTitle("网络加速上位机 · Speed Qt V5");
+    setWindowTitle("网络加速上位机 · Speed Qt V6");
     resize(1280, 880);
     setMinimumSize(1060, 720);
 
@@ -532,7 +532,28 @@ void Dialog::buildSpeedTab()
     resRow->addWidget(makeCard("加速下载速度", &m_proxySpeedLabel, "—"));
     resRow->addWidget(makeCard("加速首字节", &m_proxyTtfbLabel, "—"));
     resRow->addWidget(makeCard("速度提升", &m_ratioLabel, "—"));
+    m_directSpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
+    m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
+    m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #475569;");
     lay->addLayout(resRow);
+
+    /* 醒目结果横幅：绿色=加速有提升，红色=未提升或失败 */
+    m_resultFrame = new QFrame;
+    m_resultFrame->setObjectName("resultBanner");
+    m_resultFrame->setMinimumHeight(96);
+    m_resultFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QVBoxLayout *resultLay = new QVBoxLayout(m_resultFrame);
+    resultLay->setContentsMargins(16, 10, 16, 10);
+    resultLay->setSpacing(3);
+    m_resultTitle = new QLabel("等待测速结果");
+    m_resultTitle->setAlignment(Qt::AlignCenter);
+    m_resultDetail = new QLabel("测速完成后用绿色 / 红色醒目显示是否提升，并突出提升倍数。");
+    m_resultDetail->setAlignment(Qt::AlignCenter);
+    m_resultDetail->setWordWrap(true);
+    resultLay->addWidget(m_resultTitle);
+    resultLay->addWidget(m_resultDetail);
+    lay->addWidget(m_resultFrame);
+    setResultBanner("idle", "等待测速结果", "测速完成后用绿色 / 红色醒目显示是否提升，并突出提升倍数。");
 
     m_speedLog = new QPlainTextEdit;
     m_speedLog->setReadOnly(true);
@@ -822,13 +843,20 @@ void Dialog::stopAccel()
         return;
 
     m_uiTimer->stop();
+    const bool testWasActive = m_speedBtn && !m_speedBtn->isEnabled();
     if (m_tester)
         m_tester->abort();
+    cleanupSpeedTestArtifacts();
     if (m_speedBtn) {
         m_speedBtn->setEnabled(true);
         m_speedProgress->setRange(0, 100);
-        m_speedProgress->setValue(0);
-        m_speedStatus->setText("已停止加速，测速已取消。");
+        m_speedProgress->setValue(testWasActive ? 0 : m_speedProgress->value());
+        if (testWasActive) {
+            m_speedStatus->setText("已停止加速，测速已取消，临时文件已清理。");
+            setResultBanner("idle", "测速已取消", "停止加速时已取消测速，并清理了测速临时文件。");
+        } else {
+            m_speedStatus->setText("已停止加速，系统代理已还原；测速结果保留在页面上。");
+        }
     }
     m_proxy->stop();
     m_pac->stop();
@@ -1379,6 +1407,35 @@ void Dialog::onRestoreDefaultDomains()
 
 /* ============================ 测速对比 ============================ */
 
+void Dialog::setResultBanner(const QString &state, const QString &title, const QString &detail)
+{
+    if (!m_resultFrame || !m_resultTitle || !m_resultDetail)
+        return;
+    QString bg, border, titleColor, detailColor;
+    if (state == "good") {
+        bg = "#ecfdf5"; border = "#10b981"; titleColor = "#047857"; detailColor = "#065f46";
+    } else if (state == "bad") {
+        bg = "#fef2f2"; border = "#ef4444"; titleColor = "#b91c1c"; detailColor = "#991b1b";
+    } else if (state == "running") {
+        bg = "#eff6ff"; border = "#60a5fa"; titleColor = "#1d4ed8"; detailColor = "#1e40af";
+    } else {
+        bg = "#f8fafc"; border = "#e2e8f0"; titleColor = "#475569"; detailColor = "#64748b";
+    }
+    m_resultFrame->setStyleSheet(QString("QFrame#resultBanner { background: %1; border: 2px solid %2; border-radius: 12px; }").arg(bg, border));
+    m_resultTitle->setStyleSheet(QString("color: %1; font-size: 26px; font-weight: 800; background: transparent; border: none;").arg(titleColor));
+    m_resultDetail->setStyleSheet(QString("color: %1; font-size: 13px; background: transparent; border: none;").arg(detailColor));
+    m_resultTitle->setText(title);
+    m_resultDetail->setText(detail);
+}
+
+void Dialog::cleanupSpeedTestArtifacts()
+{
+    QDir dir(QCoreApplication::applicationDirPath());
+    const QStringList names = dir.entryList(QStringList() << "speedtest_result.txt" << "speedtest_tmp_*.txt", QDir::Files);
+    for (const QString &name : names)
+        QFile::remove(dir.filePath(name));
+}
+
 void Dialog::onStartSpeedTest()
 {
     QString url = m_speedUrlEdit->text().trimmed();
@@ -1386,6 +1443,7 @@ void Dialog::onStartSpeedTest()
         QMessageBox::warning(this, "缺少测试地址", "请填写测速文件 URL。");
         return;
     }
+    cleanupSpeedTestArtifacts();
     m_cfg.speedTestUrl = url;
     m_cfg.save(m_cfgPath);
 
@@ -1393,6 +1451,7 @@ void Dialog::onStartSpeedTest()
         appendLog("测速前检测到加速未启动，自动启动加速…");
         if (!startAccel()) {
             m_speedStatus->setText("自动启动加速失败，无法进行测速。");
+            setResultBanner("bad", "测速失败", "自动启动加速失败，无法进行测速；请查看底部运行日志。");
             return;
         }
     }
@@ -1401,14 +1460,18 @@ void Dialog::onStartSpeedTest()
     m_speedProgress->setRange(0, 0);
     m_speedLog->clear();
     m_directSpeedLabel->setText("测速中…");
+    m_directSpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
     m_directTtfbLabel->setText("—");
     m_proxySpeedLabel->setText("等待…");
+    m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
     m_proxyTtfbLabel->setText("—");
     m_ratioLabel->setText("—");
+    m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #475569;");
     m_directKBps = -1.0;
     m_proxyKBps = -1.0;
     m_testPhase.clear();
     m_speedStatus->setText("测速准备中…");
+    setResultBanner("running", "测速进行中…", "正在依次测试直连和加速路径，请稍候。");
 
     appendLog("开始测速: " + url);
     m_tester->start(url, (quint16)m_cfg.localProxyPort);
@@ -1423,6 +1486,8 @@ void Dialog::onTestPhaseStarted(const QString &phase, const QString &desc)
 {
     m_testPhase = phase;
     m_speedStatus->setText(QString("%1阶段：正在连接并等待首字节…").arg(phase == "direct" ? "直连" : "加速"));
+    if (phase == "proxy" && m_directKBps > 0)
+        setResultBanner("running", "测速进行中… 正在测试加速路径", "直连阶段已完成，正在经本地代理下载同一文件。");
     testLog("▶ " + desc);
     m_speedProgress->setRange(0, 0);
 }
@@ -1449,12 +1514,20 @@ void Dialog::onTestPhaseFinished(const QString &phase, const SpeedTester::Result
 
     if (phase == "direct") {
         m_directSpeedLabel->setText(speedTxt);
+        m_directSpeedLabel->setStyleSheet(r.ok
+            ? "font-size: 18px; font-weight: 700; color: #1d4ed8;"
+            : "font-size: 18px; font-weight: 700; color: #dc2626;");
         m_directTtfbLabel->setText(ttfbTxt);
         m_directKBps = r.ok ? (r.bytesPerSec / 1024.0) : -1.0;
         m_speedProgress->setRange(0, 100);
         m_speedProgress->setValue(50);
+        if (!r.ok)
+            setResultBanner("running", "直连阶段失败，继续测试加速路径…", "如加速路径成功仍会给出加速下载速度；失败原因见下方日志。");
     } else {
         m_proxySpeedLabel->setText(speedTxt);
+        m_proxySpeedLabel->setStyleSheet(r.ok
+            ? "font-size: 18px; font-weight: 700; color: #334155;"
+            : "font-size: 18px; font-weight: 700; color: #dc2626;");
         m_proxyTtfbLabel->setText(ttfbTxt);
         m_proxyKBps = r.ok ? (r.bytesPerSec / 1024.0) : -1.0;
         m_speedProgress->setRange(0, 100);
@@ -1463,28 +1536,63 @@ void Dialog::onTestPhaseFinished(const QString &phase, const SpeedTester::Result
 
     if (m_directKBps > 0 && m_proxyKBps > 0) {
         double ratio = m_proxyKBps / m_directKBps;
-        m_ratioLabel->setText(QString("%1 ×").arg(ratio, 0, 'f', 1));
+        double shownRatio = qRound(ratio * 100.0) / 100.0;
+        const bool up = shownRatio >= 1.0;
+        const QString color = up ? "#059669" : "#dc2626";
+        m_ratioLabel->setText(QString("%1 %2 ×").arg(up ? "▲" : "▼").arg(shownRatio, 0, 'f', 2));
+        m_ratioLabel->setStyleSheet(QString("font-size: 21px; font-weight: 800; color: %1;").arg(color));
         testLog(QString("加速提升倍数: %1 ×（加速 %2 KB/s ÷ 直连 %3 KB/s）")
-                .arg(ratio, 0, 'f', 1).arg(m_proxyKBps, 0, 'f', 1).arg(m_directKBps, 0, 'f', 1));
+                .arg(shownRatio, 0, 'f', 2).arg(m_proxyKBps, 0, 'f', 1).arg(m_directKBps, 0, 'f', 1));
     }
 }
 
 void Dialog::onTestAllFinished()
 {
+    cleanupSpeedTestArtifacts();
     m_speedBtn->setEnabled(true);
     m_speedProgress->setRange(0, 100);
     m_speedProgress->setValue(100);
     if (m_directKBps > 0 && m_proxyKBps > 0) {
         double ratio = m_proxyKBps / m_directKBps;
-        m_ratioLabel->setText(QString("%1 ×").arg(ratio, 0, 'f', 1));
-        m_speedStatus->setText(QString("测速完成：直连 %1 KB/s，加速 %2 KB/s，加速为直连的 %3 ×。")
-                               .arg(m_directKBps, 0, 'f', 1)
-                               .arg(m_proxyKBps, 0, 'f', 1)
-                               .arg(ratio, 0, 'f', 2));
+        double shownRatio = qRound(ratio * 100.0) / 100.0;
+        const bool up = shownRatio >= 1.0;
+        if (up) {
+            double gainPct = qMax(0.0, (ratio - 1.0) * 100.0);
+            m_ratioLabel->setText(QString("▲ %1 ×").arg(shownRatio, 0, 'f', 2));
+            m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #059669;");
+            m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #059669;");
+            setResultBanner("good",
+                            QString("▲ 加速有效   提升 %1 ×").arg(shownRatio, 0, 'f', 2),
+                            QString("加速 %1 KB/s · 直连 %2 KB/s · 速度提升 %3%")
+                                .arg(m_proxyKBps, 0, 'f', 1)
+                                .arg(m_directKBps, 0, 'f', 1)
+                                .arg(gainPct, 0, 'f', 1));
+            m_speedStatus->setText(QString("测速完成：绿色表示加速有效，加速为直连的 %1 ×（提升 %2%）。")
+                                   .arg(shownRatio, 0, 'f', 2).arg(gainPct, 0, 'f', 1));
+            testLog(QString("最终结果：绿色 / 加速有效 / 提升 %1 ×").arg(shownRatio, 0, 'f', 2));
+        } else {
+            double lossPct = qMax(0.0, (1.0 - ratio) * 100.0);
+            m_ratioLabel->setText(QString("▼ %1 ×").arg(shownRatio, 0, 'f', 2));
+            m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #dc2626;");
+            m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #dc2626;");
+            setResultBanner("bad",
+                            QString("▼ 加速未提升   %1 ×").arg(shownRatio, 0, 'f', 2),
+                            QString("加速 %1 KB/s · 直连 %2 KB/s · 反而慢 %3%")
+                                .arg(m_proxyKBps, 0, 'f', 1)
+                                .arg(m_directKBps, 0, 'f', 1)
+                                .arg(lossPct, 0, 'f', 1));
+            m_speedStatus->setText(QString("测速完成：红色表示加速未带来提升，加速为直连的 %1 ×（慢 %2%）。")
+                                   .arg(shownRatio, 0, 'f', 2).arg(lossPct, 0, 'f', 1));
+            testLog(QString("最终结果：红色 / 加速未提升 / %1 ×").arg(shownRatio, 0, 'f', 2));
+        }
     } else {
         m_ratioLabel->setText("—");
+        m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #b91c1c;");
+        setResultBanner("bad", "✕ 测速失败", "直连或加速阶段没有成功下载数据，无法计算提升倍数；请查看下方日志中的失败原因。");
         m_speedStatus->setText("测速完成，但至少一个阶段失败；请查看下方日志和当前 URL / 节点状态。");
+        testLog("最终结果：红色 / 测速失败");
     }
+    cleanupSpeedTestArtifacts();
     appendLog("测速完成");
 }
 

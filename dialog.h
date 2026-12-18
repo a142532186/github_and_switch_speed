@@ -106,6 +106,8 @@ private:
     QString activeNodeName() const;
     void updateModeHint();
     void testLog(const QString &msg);
+    void setResultBanner(const QString &state, const QString &title, const QString &detail);
+    void cleanupSpeedTestArtifacts();
 
     /* 配置与状态 */
     AppConfig m_cfg;
@@ -173,6 +175,9 @@ private:
     QLabel *m_proxySpeedLabel = nullptr;
     QLabel *m_proxyTtfbLabel = nullptr;
     QLabel *m_ratioLabel = nullptr;
+    QFrame *m_resultFrame = nullptr;
+    QLabel *m_resultTitle = nullptr;
+    QLabel *m_resultDetail = nullptr;
     QPlainTextEdit *m_speedLog = nullptr;
     double m_directKBps = -1.0;
     double m_proxyKBps = -1.0;
