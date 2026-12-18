@@ -71,6 +71,7 @@ Dialog::Dialog(QWidget *parent) : QDialog(parent)
     connect(m_latency, &NodeLatencyTester::finished, this, &Dialog::onLatencyFinished);
     connect(m_tester, &SpeedTester::phaseStarted, this, &Dialog::onTestPhaseStarted);
     connect(m_tester, &SpeedTester::phaseFinished, this, &Dialog::onTestPhaseFinished);
+    connect(m_tester, &SpeedTester::progress, this, &Dialog::onTestProgress);
     connect(m_tester, &SpeedTester::allFinished, this, &Dialog::onTestAllFinished);
 
     setupUi();
@@ -122,7 +123,7 @@ QFrame *Dialog::makeCard(const QString &title, QLabel **valueOut, const QString 
 
 void Dialog::setupUi()
 {
-    setWindowTitle("网络加速上位机 · Speed Qt V4");
+    setWindowTitle("网络加速上位机 · Speed Qt V5");
     resize(1280, 880);
     setMinimumSize(1060, 720);
 
@@ -519,6 +520,11 @@ void Dialog::buildSpeedTab()
     m_speedProgress->setFixedHeight(16);
     lay->addWidget(m_speedProgress);
 
+    m_speedStatus = new QLabel("尚未开始测速。点击“开始测速”会自动启动加速（如未启动），随后依次测试直连与加速两条路径。");
+    m_speedStatus->setWordWrap(true);
+    m_speedStatus->setStyleSheet("color: #475569; font-size: 12px;");
+    lay->addWidget(m_speedStatus);
+
     QHBoxLayout *resRow = new QHBoxLayout;
     resRow->setSpacing(10);
     resRow->addWidget(makeCard("直连下载速度", &m_directSpeedLabel, "—"));
@@ -816,6 +822,14 @@ void Dialog::stopAccel()
         return;
 
     m_uiTimer->stop();
+    if (m_tester)
+        m_tester->abort();
+    if (m_speedBtn) {
+        m_speedBtn->setEnabled(true);
+        m_speedProgress->setRange(0, 100);
+        m_speedProgress->setValue(0);
+        m_speedStatus->setText("已停止加速，测速已取消。");
+    }
     m_proxy->stop();
     m_pac->stop();
 
@@ -1367,11 +1381,6 @@ void Dialog::onRestoreDefaultDomains()
 
 void Dialog::onStartSpeedTest()
 {
-    if (m_state != StRunning) {
-        QMessageBox::information(this, "需要先启动加速",
-                                 "测速会对比“直连”和“经本机代理”两条路径，请先点击“启动加速”。");
-        return;
-    }
     QString url = m_speedUrlEdit->text().trimmed();
     if (url.isEmpty()) {
         QMessageBox::warning(this, "缺少测试地址", "请填写测速文件 URL。");
@@ -1379,6 +1388,14 @@ void Dialog::onStartSpeedTest()
     }
     m_cfg.speedTestUrl = url;
     m_cfg.save(m_cfgPath);
+
+    if (m_state != StRunning) {
+        appendLog("测速前检测到加速未启动，自动启动加速…");
+        if (!startAccel()) {
+            m_speedStatus->setText("自动启动加速失败，无法进行测速。");
+            return;
+        }
+    }
 
     m_speedBtn->setEnabled(false);
     m_speedProgress->setRange(0, 0);
@@ -1390,6 +1407,8 @@ void Dialog::onStartSpeedTest()
     m_ratioLabel->setText("—");
     m_directKBps = -1.0;
     m_proxyKBps = -1.0;
+    m_testPhase.clear();
+    m_speedStatus->setText("测速准备中…");
 
     appendLog("开始测速: " + url);
     m_tester->start(url, (quint16)m_cfg.localProxyPort);
@@ -1402,9 +1421,19 @@ void Dialog::testLog(const QString &msg)
 
 void Dialog::onTestPhaseStarted(const QString &phase, const QString &desc)
 {
-    Q_UNUSED(phase);
+    m_testPhase = phase;
+    m_speedStatus->setText(QString("%1阶段：正在连接并等待首字节…").arg(phase == "direct" ? "直连" : "加速"));
     testLog("▶ " + desc);
     m_speedProgress->setRange(0, 0);
+}
+
+void Dialog::onTestProgress(qint64 bytes, int elapsedMs, bool firstByte)
+{
+    const QString phaseName = (m_testPhase == "direct") ? "直连" : "加速";
+    m_speedStatus->setText(QString("%1阶段：已下载 %2，用时 %3 秒%4")
+                           .arg(phaseName, formatBytes((quint64)bytes),
+                                QString::number(elapsedMs / 1000.0, 'f', 1),
+                                firstByte ? "" : "（等待首字节）"));
 }
 
 void Dialog::onTestPhaseFinished(const QString &phase, const SpeedTester::Result &r)
@@ -1443,8 +1472,19 @@ void Dialog::onTestPhaseFinished(const QString &phase, const SpeedTester::Result
 void Dialog::onTestAllFinished()
 {
     m_speedBtn->setEnabled(true);
-    if (!m_directKBps || !m_proxyKBps)
+    m_speedProgress->setRange(0, 100);
+    m_speedProgress->setValue(100);
+    if (m_directKBps > 0 && m_proxyKBps > 0) {
+        double ratio = m_proxyKBps / m_directKBps;
+        m_ratioLabel->setText(QString("%1 ×").arg(ratio, 0, 'f', 1));
+        m_speedStatus->setText(QString("测速完成：直连 %1 KB/s，加速 %2 KB/s，加速为直连的 %3 ×。")
+                               .arg(m_directKBps, 0, 'f', 1)
+                               .arg(m_proxyKBps, 0, 'f', 1)
+                               .arg(ratio, 0, 'f', 2));
+    } else {
         m_ratioLabel->setText("—");
+        m_speedStatus->setText("测速完成，但至少一个阶段失败；请查看下方日志和当前 URL / 节点状态。");
+    }
     appendLog("测速完成");
 }
 

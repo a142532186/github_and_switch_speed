@@ -56,10 +56,16 @@ void SpeedTester::startPhase(const QString &phase)
     }
 
     QUrl qurl(m_url);
+    if (!qurl.isValid() || qurl.scheme().isEmpty()) {
+        finishPhase(true, "测速地址格式无效");
+        return;
+    }
     QNetworkRequest req(qurl);
     req.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
-    req.setHeader(QNetworkRequest::UserAgentHeader, "SpeedQt/1.0");
+    req.setHeader(QNetworkRequest::UserAgentHeader, "SpeedQt/5.0");
 
+    m_clock.restart();
+    m_timer->start(15000);
     m_reply = m_nam->get(req);
 
     connect(m_reply, &QNetworkReply::readyRead, this, [this]() {
@@ -69,6 +75,8 @@ void SpeedTester::startPhase(const QString &phase)
         if (!d.isEmpty() && m_firstByteMs < 0)
             m_firstByteMs = (int)m_clock.elapsed();
         m_bytes += d.size();
+        if (!d.isEmpty())
+            emit progress(m_bytes, (int)m_clock.elapsed(), m_firstByteMs >= 0);
     });
 
     connect(m_reply, &QNetworkReply::finished, this, [this]() {
@@ -84,8 +92,6 @@ void SpeedTester::startPhase(const QString &phase)
         finishPhase(false, err);
     });
 
-    m_clock.restart();
-    m_timer->start(15000);
 }
 
 void SpeedTester::finishPhase(bool forceError, const QString &errText)

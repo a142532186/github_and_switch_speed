@@ -139,3 +139,16 @@ mingw32-make -j4
 - 界面增加模式说明条和下拉框提示，明确 PAC 与全局 HTTP/HTTPS 代理的区别和适用范围；标题更新为 V4。
 - 任天堂双路竞速、节点选路和 GitHub 原有逻辑均保持不变。
 - V4 实测（隔离端口 30922，全局模式）：`http://www.baidu.com` 200/0.03s、`https://www.baidu.com` 200/0.06s、`https://mcs.doubao.com` 正常建立 TLS、任天堂 `main.css` 200/1.25s（约 185 KB/s），不再出现请求洪泛或 0 字节；停止后 `ProxyEnable`、`ProxyServer`、`ProxyOverride`、`AutoConfigURL` 均完整还原。
+
+## 九、V5 更新：修复测速对比并加入内置测试功能（2026-12-18）
+
+### 1. 为什么之前测速对比用不了
+Qt 的 `QNetworkAccessManager` 走 HTTPS 依赖 OpenSSL 运行库，而程序目录没有带 `libssl-1_1.dll` / `libcrypto-1_1.dll`，因此点击测速会立刻得到 `TLS initialization failed`，直连与加速两个阶段都失败。V5 已把 32 位 OpenSSL 1.1 运行库一并放入 `release`、`dist` 和便携压缩包。
+
+### 2. V5 改进
+- 点击“开始测速”时如果加速尚未启动，会自动启动加速再进行测试，不再弹出“需要先启动加速”直接拒绝。
+- 增加测速实时进度显示（当前阶段、已下载数据量、已用时间、是否收到首字节）；修正测速完成后速度提升倍率被清空的问题。
+- 停止加速时会自动取消正在进行的测速并恢复按钮状态，避免按钮一直灰掉。
+- 新增命令行测试模式：`speed.exe --speedtest [URL]`，无需打开窗口即可依次测试直连和经本地代理两条路径，结果写入 exe 同目录的 `speedtest_result.txt`。
+- 版本号更新为 V5；任天堂节点与双路竞速逻辑保持不变。
+- 实测（`main.css`）：直连约 2.7 MB/s、经本地代理约 2.2 MB/s，两阶段均成功返回数据。

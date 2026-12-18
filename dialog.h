@@ -70,6 +70,7 @@ private slots:
     void onStartSpeedTest();
     void onTestPhaseStarted(const QString &phase, const QString &desc);
     void onTestPhaseFinished(const QString &phase, const SpeedTester::Result &r);
+    void onTestProgress(qint64 bytes, int elapsedMs, bool firstByte);
     void onTestAllFinished();
 
     void onSaveLog();
@@ -125,6 +126,7 @@ private:
     QLabel *m_badge = nullptr;
     QLabel *m_portHint = nullptr;
     QLabel *m_modeHint = nullptr;
+    QString m_testPhase;
 
     /* KPI 卡片 */
     QLabel *m_kpiNode = nullptr;
@@ -165,6 +167,7 @@ private:
     QLineEdit *m_speedUrlEdit = nullptr;
     QPushButton *m_speedBtn = nullptr;
     QProgressBar *m_speedProgress = nullptr;
+    QLabel *m_speedStatus = nullptr;
     QLabel *m_directSpeedLabel = nullptr;
     QLabel *m_directTtfbLabel = nullptr;
     QLabel *m_proxySpeedLabel = nullptr;

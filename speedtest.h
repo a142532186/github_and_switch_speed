@@ -32,6 +32,7 @@ public:
 signals:
     void phaseStarted(const QString &phase, const QString &desc);
     void phaseFinished(const QString &phase, const SpeedTester::Result &r);
+    void progress(qint64 bytes, int elapsedMs, bool firstByte);
     void allFinished();
 
 private:
