@@ -1,5 +1,13 @@
 # 网络加速上位机（Speed Qt）
 
+> [!IMPORTANT]
+> ## 📦 便携运行版（免安装 · 解压即用）
+> **直接下载：[SpeedQt_V7_Portable.zip](https://github.com/a142532186/github_and_switch_speed/raw/main/SpeedQt_V7_Portable.zip)**（约 14.7 MB）
+>
+> 已内置 Qt 5.14.2 与 OpenSSL 1.1 全部 32 位运行库，**无需安装 Qt、OpenSSL 或编译环境**；下载解压后双击 `speed.exe` 即可运行。
+>
+> SHA-256：`F1C81E0E0177F11FD00AD7412F14FC2999ED289B4A8F544A7D76358F90565E9D`
+
 > 本仓库同时收录另一个独立 Qt 项目：[AIDeploy Studio —— 四合一 AI 桌面工作台（Claude Code / Codex CLI / OpenClaw / Hermes Agent）](AIDeployStudio/README.md)。
 
 把原来的 GitHubPP（Electron 套壳 + 远程 JSON 配置的 SOCKS5 代理）用 Qt 5.14.2 Widgets 重新实现成一台本机上位机，并增加了站点切换、节点管理、故障切换与隧道重试、测速对比、实时流量监控、Git 代理引流、CSV 记录等功能。当前内置 GitHub 源码加速与任天堂香港官网加速两套规则，顶部“加速站点”下拉框一键切换。
