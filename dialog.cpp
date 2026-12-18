@@ -69,9 +69,11 @@ Dialog::Dialog(QWidget *parent) : QDialog(parent)
     connect(m_proxy, &ProxyServer::failover, this, &Dialog::onProxyFailover);
     connect(m_latency, &NodeLatencyTester::latencyResult, this, &Dialog::onLatencyResult);
     connect(m_latency, &NodeLatencyTester::finished, this, &Dialog::onLatencyFinished);
+    connect(m_tester, &SpeedTester::siteStarted, this, &Dialog::onTestSiteStarted);
     connect(m_tester, &SpeedTester::phaseStarted, this, &Dialog::onTestPhaseStarted);
     connect(m_tester, &SpeedTester::phaseFinished, this, &Dialog::onTestPhaseFinished);
     connect(m_tester, &SpeedTester::progress, this, &Dialog::onTestProgress);
+    connect(m_tester, &SpeedTester::siteFinished, this, &Dialog::onTestSiteFinished);
     connect(m_tester, &SpeedTester::allFinished, this, &Dialog::onTestAllFinished);
 
     setupUi();
@@ -123,7 +125,7 @@ QFrame *Dialog::makeCard(const QString &title, QLabel **valueOut, const QString 
 
 void Dialog::setupUi()
 {
-    setWindowTitle("网络加速上位机 · Speed Qt V6");
+    setWindowTitle("网络加速上位机 · Speed Qt V7");
     resize(1280, 880);
     setMinimumSize(1060, 720);
 
@@ -193,6 +195,7 @@ void Dialog::setupUi()
     connect(m_startBtn, &QPushButton::clicked, this, &Dialog::onStartClicked);
 
     m_siteCombo = new QComboBox;
+    m_siteCombo->addItem("任天堂 + GitHub（推荐）", "both");
     m_siteCombo->addItem("GitHub 源码加速", "github");
     m_siteCombo->addItem("任天堂香港官网", "nintendo");
     m_siteCombo->addItem("自定义域名规则", "custom");
@@ -500,19 +503,27 @@ void Dialog::buildSpeedTab()
     lay->setContentsMargins(8, 8, 8, 8);
     lay->setSpacing(8);
 
-    QLabel *tip = new QLabel("先直连下载测试文件 15 秒，再经本地代理下载同一文件，对比平均速率。需先启动加速。");
+    QLabel *tip = new QLabel("V7 长期稳定测速：任天堂香港与 GitHub 两个测速文件，各自测试直连和经本地代理两条路径；"
+                             "每阶段 3 轮 × 5 秒稳态下载（首字节前最多 10 秒连接宽限），取中位数作为稳定值（消除瞬时抖动），完成后自动把更快的线路应用到加速器。");
+    tip->setWordWrap(true);
     tip->setStyleSheet("color: #7b8794; font-size: 12px;");
     lay->addWidget(tip);
 
-    QHBoxLayout *urlRow = new QHBoxLayout;
-    urlRow->addWidget(new QLabel("测试文件"));
-    m_speedUrlEdit = new QLineEdit;
-    m_speedBtn = new QPushButton("开始测速（直连 vs 加速）");
+    QHBoxLayout *ntRow = new QHBoxLayout;
+    ntRow->addWidget(new QLabel("任天堂测速文件"));
+    m_nintendoUrlEdit = new QLineEdit;
+    ntRow->addWidget(m_nintendoUrlEdit, 1);
+    lay->addLayout(ntRow);
+
+    QHBoxLayout *ghRow = new QHBoxLayout;
+    ghRow->addWidget(new QLabel("GitHub 测速文件"));
+    m_githubUrlEdit = new QLineEdit;
+    ghRow->addWidget(m_githubUrlEdit, 1);
+    m_speedBtn = new QPushButton("开始长期测速并应用选路");
     m_speedBtn->setObjectName("primaryBtn");
     connect(m_speedBtn, &QPushButton::clicked, this, &Dialog::onStartSpeedTest);
-    urlRow->addWidget(m_speedUrlEdit, 1);
-    urlRow->addWidget(m_speedBtn);
-    lay->addLayout(urlRow);
+    ghRow->addWidget(m_speedBtn);
+    lay->addLayout(ghRow);
 
     m_speedProgress = new QProgressBar;
     m_speedProgress->setRange(0, 100);
@@ -520,44 +531,58 @@ void Dialog::buildSpeedTab()
     m_speedProgress->setFixedHeight(16);
     lay->addWidget(m_speedProgress);
 
-    m_speedStatus = new QLabel("尚未开始测速。点击“开始测速”会自动启动加速（如未启动），随后依次测试直连与加速两条路径。");
+    m_speedStatus = new QLabel("尚未开始测速。点击“开始长期测速”会自动启动加速（如未启动），依次测试任天堂与 GitHub 的直连/加速稳定速度。");
     m_speedStatus->setWordWrap(true);
     m_speedStatus->setStyleSheet("color: #475569; font-size: 12px;");
     lay->addWidget(m_speedStatus);
 
-    QHBoxLayout *resRow = new QHBoxLayout;
-    resRow->setSpacing(10);
-    resRow->addWidget(makeCard("直连下载速度", &m_directSpeedLabel, "—"));
-    resRow->addWidget(makeCard("直连首字节", &m_directTtfbLabel, "—"));
-    resRow->addWidget(makeCard("加速下载速度", &m_proxySpeedLabel, "—"));
-    resRow->addWidget(makeCard("加速首字节", &m_proxyTtfbLabel, "—"));
-    resRow->addWidget(makeCard("速度提升", &m_ratioLabel, "—"));
-    m_directSpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
-    m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
-    m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #475569;");
-    lay->addLayout(resRow);
+    auto buildPanel = [&](const QString &title, QLabel **verdictOut, QLabel **directOut,
+                          QLabel **proxyOut, QLabel **metaOut) -> QFrame* {
+        QFrame *panel = new QFrame;
+        panel->setMinimumHeight(178);
+        panel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        QVBoxLayout *v = new QVBoxLayout(panel);
+        v->setContentsMargins(16, 12, 16, 12);
+        v->setSpacing(4);
+        QLabel *titleLabel = new QLabel(title);
+        titleLabel->setAlignment(Qt::AlignCenter);
+        titleLabel->setStyleSheet("font-size: 15px; font-weight: 700; color: #334155; background: transparent; border: none;");
+        QLabel *verdict = new QLabel("等待测速");
+        verdict->setAlignment(Qt::AlignCenter);
+        QLabel *direct = new QLabel("直连稳定值：—");
+        direct->setAlignment(Qt::AlignCenter);
+        QLabel *proxy = new QLabel("加速稳定值：—");
+        proxy->setAlignment(Qt::AlignCenter);
+        QLabel *meta = new QLabel("3 轮 × 5 秒中位数 · 首字节 —");
+        meta->setAlignment(Qt::AlignCenter);
+        meta->setWordWrap(true);
+        v->addWidget(titleLabel);
+        v->addWidget(verdict);
+        v->addWidget(direct);
+        v->addWidget(proxy);
+        v->addWidget(meta);
+        *verdictOut = verdict;
+        *directOut = direct;
+        *proxyOut = proxy;
+        *metaOut = meta;
+        return panel;
+    };
 
-    /* 醒目结果横幅：绿色=加速有提升，红色=未提升或失败 */
-    m_resultFrame = new QFrame;
-    m_resultFrame->setObjectName("resultBanner");
-    m_resultFrame->setMinimumHeight(96);
-    m_resultFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    QVBoxLayout *resultLay = new QVBoxLayout(m_resultFrame);
-    resultLay->setContentsMargins(16, 10, 16, 10);
-    resultLay->setSpacing(3);
-    m_resultTitle = new QLabel("等待测速结果");
-    m_resultTitle->setAlignment(Qt::AlignCenter);
-    m_resultDetail = new QLabel("测速完成后用绿色 / 红色醒目显示是否提升，并突出提升倍数。");
-    m_resultDetail->setAlignment(Qt::AlignCenter);
-    m_resultDetail->setWordWrap(true);
-    resultLay->addWidget(m_resultTitle);
-    resultLay->addWidget(m_resultDetail);
-    lay->addWidget(m_resultFrame);
-    setResultBanner("idle", "等待测速结果", "测速完成后用绿色 / 红色醒目显示是否提升，并突出提升倍数。");
+    QHBoxLayout *panels = new QHBoxLayout;
+    panels->setSpacing(12);
+    m_ntPanel = buildPanel("任天堂香港官网", &m_ntVerdict, &m_ntDirect, &m_ntProxy, &m_ntMeta);
+    m_ghPanel = buildPanel("GitHub", &m_ghVerdict, &m_ghDirect, &m_ghProxy, &m_ghMeta);
+    panels->addWidget(m_ntPanel, 1);
+    panels->addWidget(m_ghPanel, 1);
+    lay->addLayout(panels);
+    updateSitePanel("nintendo", "idle", "等待测速", "直连稳定值：—", "加速稳定值：—",
+                    "3 轮 × 5 秒中位数 · 首字节 —");
+    updateSitePanel("github", "idle", "等待测速", "直连稳定值：—", "加速稳定值：—",
+                    "3 轮 × 5 秒中位数 · 首字节 —");
 
     m_speedLog = new QPlainTextEdit;
     m_speedLog->setReadOnly(true);
-    m_speedLog->setMaximumHeight(120);
+    m_speedLog->setMaximumHeight(150);
     lay->addWidget(m_speedLog, 1);
 
     m_tabs->addTab(w, "测速对比");
@@ -596,7 +621,8 @@ void Dialog::loadConfigToUi()
     updateModeHint();
     m_gitCheck->setChecked(m_cfg.gitProxy);
     m_csvCheck->setChecked(m_cfg.csvRecord);
-    m_speedUrlEdit->setText(m_cfg.speedTestUrl);
+    m_nintendoUrlEdit->setText(m_cfg.speedTestUrlNintendo);
+    m_githubUrlEdit->setText(m_cfg.speedTestUrlGithub);
     m_domainEdit->setPlainText(m_cfg.domains.join("\n"));
     setSiteComboSilently(m_cfg.site);
     rebuildNodeTable();
@@ -625,8 +651,12 @@ void Dialog::saveConfigFromUi()
     m_cfg.mode = (m_modeCombo->currentIndex() == 1) ? "global" : "pac";
     m_cfg.gitProxy = m_gitCheck->isChecked();
     m_cfg.csvRecord = m_csvCheck->isChecked();
-    if (!m_speedUrlEdit->text().trimmed().isEmpty())
-        m_cfg.speedTestUrl = m_speedUrlEdit->text().trimmed();
+    if (!m_nintendoUrlEdit->text().trimmed().isEmpty()) {
+        m_cfg.speedTestUrlNintendo = m_nintendoUrlEdit->text().trimmed();
+        m_cfg.speedTestUrl = m_cfg.speedTestUrlNintendo;
+    }
+    if (!m_githubUrlEdit->text().trimmed().isEmpty())
+        m_cfg.speedTestUrlGithub = m_githubUrlEdit->text().trimmed();
 }
 
 void Dialog::rebuildNodeTable()
@@ -771,6 +801,7 @@ bool Dialog::startAccel()
 
     m_proxy->setNodes(proxyNodes(), active);
     m_proxy->setDomains(m_cfg.domains);
+    applyRoutesToProxy();
     m_proxy->resetStats();
 
     QString err;
@@ -847,13 +878,16 @@ void Dialog::stopAccel()
     if (m_tester)
         m_tester->abort();
     cleanupSpeedTestArtifacts();
+    if (m_proxy)
+        m_proxy->clearSiteOverrides();
     if (m_speedBtn) {
         m_speedBtn->setEnabled(true);
         m_speedProgress->setRange(0, 100);
         m_speedProgress->setValue(testWasActive ? 0 : m_speedProgress->value());
         if (testWasActive) {
             m_speedStatus->setText("已停止加速，测速已取消，临时文件已清理。");
-            setResultBanner("idle", "测速已取消", "停止加速时已取消测速，并清理了测速临时文件。");
+            updateSitePanel("nintendo", "idle", "测速已取消", "直连稳定值：—", "加速稳定值：—", "停止加速时已取消测速");
+            updateSitePanel("github", "idle", "测速已取消", "直连稳定值：—", "加速稳定值：—", "停止加速时已取消测速");
         } else {
             m_speedStatus->setText("已停止加速，系统代理已还原；测速结果保留在页面上。");
         }
@@ -1340,33 +1374,38 @@ void Dialog::onSiteComboChanged(int idx)
     applySite(siteId, true);
 }
 
+void Dialog::applyRoutesToProxy()
+{
+    if (!m_proxy)
+        return;
+    m_proxy->setSiteRoute("nintendo", m_cfg.nintendoRoute);
+    m_proxy->setSiteRoute("github", m_cfg.githubRoute);
+}
+
 void Dialog::applySite(const QString &siteId, bool save)
 {
     QStringList domains;
-    QString testUrl;
     QString siteName;
-    if (siteId == "nintendo") {
+    AppConfig def = AppConfig::defaults();
+    if (siteId == "both") {
+        siteName = "任天堂香港官网 + GitHub";
+        domains = def.domains;
+        domains.removeDuplicates();
+    } else if (siteId == "nintendo") {
         siteName = "任天堂香港官网";
         domains << "nintendo.com" << "nintendo.com.hk" << "nintendo.net"
-                << "nintendo.co.jp" << "i3.ytimg.com";
-        testUrl = "https://www.nintendo.com.hk/hk/assets/css/main.css";
+                << "nintendo.co.jp" << "nintendo.hk" << "i3.ytimg.com";
     } else if (siteId == "github") {
         siteName = "GitHub";
-        AppConfig def = AppConfig::defaults();
-        for (const QString &d : def.domains)
-            if (d != "arkoselabs.com")
-                domains << d;
-        testUrl = def.speedTestUrl;
+        domains << "github.com" << "githubusercontent.com" << "github.githubassets.com"
+                << "codeload.github.com" << "raw.githubusercontent.com"
+                << "release-assets.githubusercontent.com";
     } else {
         return;
     }
 
     m_cfg.site = siteId;
     m_cfg.domains = domains;
-    if (!testUrl.isEmpty()) {
-        m_cfg.speedTestUrl = testUrl;
-        m_speedUrlEdit->setText(testUrl);
-    }
     m_domainEdit->setPlainText(domains.join("\n"));
     m_proxy->setDomains(domains);
     m_pac->setDomains(domains);
@@ -1399,33 +1438,56 @@ void Dialog::onApplyDomains()
 
 void Dialog::onRestoreDefaultDomains()
 {
-    if (m_siteCombo->currentData().toString() != "github")
-        m_siteCombo->setCurrentIndex(m_siteCombo->findData("github"));
+    if (m_siteCombo->currentData().toString() != "both")
+        m_siteCombo->setCurrentIndex(m_siteCombo->findData("both"));
     else
-        applySite("github", true);
+        applySite("both", true);
 }
 
-/* ============================ 测速对比 ============================ */
+/* ============================ 测速对比（V7 长期稳定测速 + 智能选路） ============================ */
 
-void Dialog::setResultBanner(const QString &state, const QString &title, const QString &detail)
+static QString siteDisplayName(const QString &site)
 {
-    if (!m_resultFrame || !m_resultTitle || !m_resultDetail)
-        return;
-    QString bg, border, titleColor, detailColor;
-    if (state == "good") {
-        bg = "#ecfdf5"; border = "#10b981"; titleColor = "#047857"; detailColor = "#065f46";
-    } else if (state == "bad") {
-        bg = "#fef2f2"; border = "#ef4444"; titleColor = "#b91c1c"; detailColor = "#991b1b";
-    } else if (state == "running") {
-        bg = "#eff6ff"; border = "#60a5fa"; titleColor = "#1d4ed8"; detailColor = "#1e40af";
+    return site == "nintendo" ? QStringLiteral("任天堂香港") : QStringLiteral("GitHub");
+}
+
+void Dialog::updateSitePanel(const QString &site, const QString &state, const QString &verdict,
+                             const QString &directText, const QString &proxyText, const QString &meta)
+{
+    QFrame *frame = nullptr;
+    QLabel *verdictLabel = nullptr;
+    QLabel *directLabel = nullptr;
+    QLabel *proxyLabel = nullptr;
+    QLabel *metaLabel = nullptr;
+    if (site == "nintendo") {
+        frame = m_ntPanel; verdictLabel = m_ntVerdict; directLabel = m_ntDirect;
+        proxyLabel = m_ntProxy; metaLabel = m_ntMeta;
+    } else if (site == "github") {
+        frame = m_ghPanel; verdictLabel = m_ghVerdict; directLabel = m_ghDirect;
+        proxyLabel = m_ghProxy; metaLabel = m_ghMeta;
     } else {
-        bg = "#f8fafc"; border = "#e2e8f0"; titleColor = "#475569"; detailColor = "#64748b";
+        return;
     }
-    m_resultFrame->setStyleSheet(QString("QFrame#resultBanner { background: %1; border: 2px solid %2; border-radius: 12px; }").arg(bg, border));
-    m_resultTitle->setStyleSheet(QString("color: %1; font-size: 26px; font-weight: 800; background: transparent; border: none;").arg(titleColor));
-    m_resultDetail->setStyleSheet(QString("color: %1; font-size: 13px; background: transparent; border: none;").arg(detailColor));
-    m_resultTitle->setText(title);
-    m_resultDetail->setText(detail);
+    if (!frame || !verdictLabel || !directLabel || !proxyLabel || !metaLabel)
+        return;
+
+    QString bg = "#f8fafc", border = "#cbd5e1", verdictColor = "#475569", proxyColor = "#475569";
+    if (state == "good") {
+        bg = "#ecfdf5"; border = "#10b981"; verdictColor = "#047857"; proxyColor = "#059669";
+    } else if (state == "bad") {
+        bg = "#fef2f2"; border = "#ef4444"; verdictColor = "#b91c1c"; proxyColor = "#dc2626";
+    } else if (state == "running") {
+        bg = "#eff6ff"; border = "#60a5fa"; verdictColor = "#1d4ed8"; proxyColor = "#1d4ed8";
+    }
+    frame->setStyleSheet(QString("QFrame#sitePanel { background: %1; border: 2px solid %2; border-radius: 12px; }").arg(bg, border));
+    verdictLabel->setStyleSheet(QString("color: %1; font-size: 25px; font-weight: 800; background: transparent; border: none;").arg(verdictColor));
+    directLabel->setStyleSheet("color: #334155; font-size: 14px; font-weight: 600; background: transparent; border: none;");
+    proxyLabel->setStyleSheet(QString("color: %1; font-size: 14px; font-weight: 700; background: transparent; border: none;").arg(proxyColor));
+    metaLabel->setStyleSheet("color: #64748b; font-size: 12px; background: transparent; border: none;");
+    verdictLabel->setText(verdict);
+    directLabel->setText(directText);
+    proxyLabel->setText(proxyText);
+    metaLabel->setText(meta);
 }
 
 void Dialog::cleanupSpeedTestArtifacts()
@@ -1438,43 +1500,52 @@ void Dialog::cleanupSpeedTestArtifacts()
 
 void Dialog::onStartSpeedTest()
 {
-    QString url = m_speedUrlEdit->text().trimmed();
-    if (url.isEmpty()) {
-        QMessageBox::warning(this, "缺少测试地址", "请填写测速文件 URL。");
+    const QString ntUrl = m_nintendoUrlEdit->text().trimmed();
+    const QString ghUrl = m_githubUrlEdit->text().trimmed();
+    if (ntUrl.isEmpty() || ghUrl.isEmpty()) {
+        QMessageBox::warning(this, "缺少测试地址", "请同时填写任天堂和 GitHub 两个测速文件 URL。");
         return;
     }
     cleanupSpeedTestArtifacts();
-    m_cfg.speedTestUrl = url;
+    m_cfg.speedTestUrlNintendo = ntUrl;
+    m_cfg.speedTestUrlGithub = ghUrl;
+    m_cfg.speedTestUrl = ntUrl;
     m_cfg.save(m_cfgPath);
 
     if (m_state != StRunning) {
         appendLog("测速前检测到加速未启动，自动启动加速…");
         if (!startAccel()) {
             m_speedStatus->setText("自动启动加速失败，无法进行测速。");
-            setResultBanner("bad", "测速失败", "自动启动加速失败，无法进行测速；请查看底部运行日志。");
+            updateSitePanel("nintendo", "bad", "✕ 测速失败", "直连稳定值：—", "加速稳定值：—", "自动启动加速失败");
+            updateSitePanel("github", "bad", "✕ 测速失败", "直连稳定值：—", "加速稳定值：—", "自动启动加速失败");
             return;
         }
     }
 
     m_speedBtn->setEnabled(false);
-    m_speedProgress->setRange(0, 0);
+    m_speedProgress->setRange(0, 12);
+    m_speedProgress->setValue(0);
     m_speedLog->clear();
-    m_directSpeedLabel->setText("测速中…");
-    m_directSpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
-    m_directTtfbLabel->setText("—");
-    m_proxySpeedLabel->setText("等待…");
-    m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #334155;");
-    m_proxyTtfbLabel->setText("—");
-    m_ratioLabel->setText("—");
-    m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #475569;");
-    m_directKBps = -1.0;
-    m_proxyKBps = -1.0;
+    m_testSite.clear();
     m_testPhase.clear();
-    m_speedStatus->setText("测速准备中…");
-    setResultBanner("running", "测速进行中…", "正在依次测试直连和加速路径，请稍候。");
+    updateSitePanel("nintendo", "running", "排队中…", "直连稳定值：等待", "加速稳定值：等待",
+                    "3 轮 × 5 秒中位数 · 等待测速");
+    updateSitePanel("github", "running", "排队中…", "直连稳定值：等待", "加速稳定值：等待",
+                    "3 轮 × 5 秒中位数 · 等待测速");
+    m_speedStatus->setText("长期稳定测速准备中：任天堂 + GitHub，各测 3 轮 × 5 秒稳态下载（直连 vs 加速）…");
 
-    appendLog("开始测速: " + url);
-    m_tester->start(url, (quint16)m_cfg.localProxyPort);
+    QList<SpeedTester::SiteTarget> sites;
+    SpeedTester::SiteTarget nt;
+    nt.key = "nintendo"; nt.name = "任天堂香港"; nt.url = ntUrl;
+    SpeedTester::SiteTarget gh;
+    gh.key = "github"; gh.name = "GitHub"; gh.url = ghUrl;
+    sites.append(nt);
+    sites.append(gh);
+
+    appendLog("开始 V7 长期稳定测速：任天堂 + GitHub，每阶段 3 轮 × 5 秒稳态下载（首字节省略在 10 秒宽限内），取中位数");
+    appendLog("任天堂测速文件: " + ntUrl);
+    appendLog("GitHub 测速文件: " + ghUrl);
+    m_tester->start(sites, (quint16)m_cfg.localProxyPort, 3, 5000);
 }
 
 void Dialog::testLog(const QString &msg)
@@ -1482,118 +1553,186 @@ void Dialog::testLog(const QString &msg)
     m_speedLog->appendPlainText(msg);
 }
 
-void Dialog::onTestPhaseStarted(const QString &phase, const QString &desc)
+void Dialog::onTestSiteStarted(const QString &site, const QString &name, const QString &url)
 {
-    m_testPhase = phase;
-    m_speedStatus->setText(QString("%1阶段：正在连接并等待首字节…").arg(phase == "direct" ? "直连" : "加速"));
-    if (phase == "proxy" && m_directKBps > 0)
-        setResultBanner("running", "测速进行中… 正在测试加速路径", "直连阶段已完成，正在经本地代理下载同一文件。");
-    testLog("▶ " + desc);
-    m_speedProgress->setRange(0, 0);
+    m_testSite = site;
+    testLog(QString("=== %1 开始测速: %2 ===").arg(name, url));
+    updateSitePanel(site, "running", "测速中…", "直连稳定值：测试中…", "加速稳定值：等待…",
+                    "3 轮 × 5 秒中位数 · 正在测试直连");
 }
 
-void Dialog::onTestProgress(qint64 bytes, int elapsedMs, bool firstByte)
+void Dialog::onTestPhaseStarted(const QString &site, const QString &phase, int round, int rounds, const QString &desc)
 {
-    const QString phaseName = (m_testPhase == "direct") ? "直连" : "加速";
-    m_speedStatus->setText(QString("%1阶段：已下载 %2，用时 %3 秒%4")
-                           .arg(phaseName, formatBytes((quint64)bytes),
+    m_testSite = site;
+    m_testPhase = phase;
+    if (phase == "proxy") {
+        /* 测速阶段强制走节点路径，准确评估“开启加速”后的稳定速度；
+         * 整个站点测完后会按实测结果自动决定保留节点还是切回直连。 */
+        m_proxy->setSiteOverride(site, "node");
+    }
+    const QString phaseName = (phase == "direct") ? "直连" : "加速";
+    m_speedStatus->setText(QString("%1 · %2 第 %3/%4 轮：%5…")
+                           .arg(siteDisplayName(site), phaseName).arg(round).arg(rounds).arg(desc));
+    testLog(QString("▶ %1 · %2 第 %3/%4 轮 (%5)").arg(siteDisplayName(site), phaseName).arg(round).arg(rounds).arg(desc));
+
+    const int siteIdx = (site == "nintendo") ? 0 : 1;
+    const int phaseIdx = (phase == "direct") ? 0 : 1;
+    const int step = (siteIdx * 2 + phaseIdx) * rounds + (round - 1);
+    m_speedProgress->setRange(0, 12);
+    m_speedProgress->setValue(qBound(0, step, 11));
+
+    if (phase == "proxy") {
+        const QString directNow = (site == "nintendo")
+                ? (m_ntDirect ? m_ntDirect->text() : QString("直连稳定值：—"))
+                : (m_ghDirect ? m_ghDirect->text() : QString("直连稳定值：—"));
+        updateSitePanel(site, "running", "测速中…", directNow,
+                        "加速稳定值：测试中…",
+                        QString("第 %1/%2 轮 · 本地代理 127.0.0.1:%3").arg(round).arg(rounds).arg(m_cfg.localProxyPort));
+    }
+}
+
+void Dialog::onTestProgress(const QString &site, const QString &phase, int round, int rounds,
+                            qint64 roundBytes, qint64 phaseBytes, int elapsedMs, bool firstByte)
+{
+    Q_UNUSED(phaseBytes);
+    const QString phaseName = (phase == "direct") ? "直连" : "加速";
+    m_speedStatus->setText(QString("%1 · %2 第 %3/%4 轮：本轮已下载 %5，用时 %6 s%7")
+                           .arg(siteDisplayName(site), phaseName).arg(round).arg(rounds)
+                           .arg(formatBytes((quint64)roundBytes),
                                 QString::number(elapsedMs / 1000.0, 'f', 1),
                                 firstByte ? "" : "（等待首字节）"));
 }
 
-void Dialog::onTestPhaseFinished(const QString &phase, const SpeedTester::Result &r)
+void Dialog::onTestPhaseFinished(const QString &site, const QString &phase, const SpeedTester::Result &r)
 {
-    QString speedTxt = r.ok ? formatSpeed(r.bytesPerSec) : "失败";
-    QString ttfbTxt = (r.ok && r.firstByteMs >= 0) ? QString("%1 ms").arg(r.firstByteMs) : "—";
-    QString line = QString("%1: %2 | 首字节 %3 | 下载 %4 / %5 s")
-            .arg(phase == "direct" ? "直连" : "加速", speedTxt, ttfbTxt,
-                 formatBytes((quint64)r.bytes), QString::number(r.elapsedMs / 1000.0, 'f', 1));
-    if (!r.error.isEmpty())
-        line += " | " + r.error;
+    const QString phaseName = (phase == "direct") ? "直连" : "加速";
+    QString line;
+    if (r.ok) {
+        line = QString("%1 · %2 稳定值: %3 | 成功 %4/%5 轮 | 首字节 %6 ms | 轮区间 %7 ~ %8")
+                .arg(siteDisplayName(site), phaseName, formatSpeed(r.bytesPerSec))
+                .arg(r.roundsOk).arg(r.roundsTotal)
+                .arg(r.firstByteMs >= 0 ? QString::number(r.firstByteMs) : QString("—"))
+                .arg(formatSpeed(r.minBytesPerSec), formatSpeed(r.maxBytesPerSec));
+        if (!r.error.isEmpty())
+            line += " | " + r.error;
+    } else {
+        line = QString("%1 · %2 测速失败: %3").arg(siteDisplayName(site), phaseName, r.error);
+    }
     testLog(line);
 
+    const int siteIdx = (site == "nintendo") ? 0 : 1;
+    const int phaseIdx = (phase == "direct") ? 0 : 1;
+    const int step = (siteIdx * 2 + phaseIdx + 1) * 3;
+    m_speedProgress->setRange(0, 12);
+    m_speedProgress->setValue(qBound(0, step, 12));
+
     if (phase == "direct") {
-        m_directSpeedLabel->setText(speedTxt);
-        m_directSpeedLabel->setStyleSheet(r.ok
-            ? "font-size: 18px; font-weight: 700; color: #1d4ed8;"
-            : "font-size: 18px; font-weight: 700; color: #dc2626;");
-        m_directTtfbLabel->setText(ttfbTxt);
-        m_directKBps = r.ok ? (r.bytesPerSec / 1024.0) : -1.0;
-        m_speedProgress->setRange(0, 100);
-        m_speedProgress->setValue(50);
-        if (!r.ok)
-            setResultBanner("running", "直连阶段失败，继续测试加速路径…", "如加速路径成功仍会给出加速下载速度；失败原因见下方日志。");
+        const QString directTxt = r.ok ? ("直连稳定值：" + formatSpeed(r.bytesPerSec))
+                                       : ("直连失败：" + (r.error.isEmpty() ? "未知错误" : r.error.left(40)));
+        const QString meta = r.ok
+                ? QString("直连 %1/%2 轮成功 · 首字节 %3 ms · 即将测试加速路径")
+                  .arg(r.roundsOk).arg(r.roundsTotal).arg(r.firstByteMs >= 0 ? QString::number(r.firstByteMs) : "—")
+                : "直连未成功，继续测试加速路径";
+        updateSitePanel(site, "running", "直连完成，测试加速…", directTxt, "加速稳定值：测试中…", meta);
     } else {
-        m_proxySpeedLabel->setText(speedTxt);
-        m_proxySpeedLabel->setStyleSheet(r.ok
-            ? "font-size: 18px; font-weight: 700; color: #334155;"
-            : "font-size: 18px; font-weight: 700; color: #dc2626;");
-        m_proxyTtfbLabel->setText(ttfbTxt);
-        m_proxyKBps = r.ok ? (r.bytesPerSec / 1024.0) : -1.0;
-        m_speedProgress->setRange(0, 100);
-        m_speedProgress->setValue(100);
+        m_speedStatus->setText(QString("%1 测速阶段完成，正在应用智能选路…").arg(siteDisplayName(site)));
+    }
+}
+
+void Dialog::onTestSiteFinished(const QString &site, const SpeedTester::Result &direct, const SpeedTester::Result &proxy)
+{
+    m_proxy->setSiteOverride(site, QString());
+    const QString directTxt = direct.ok ? ("直连稳定值：" + formatSpeed(direct.bytesPerSec))
+                                        : ("直连失败：" + (direct.error.isEmpty() ? "未知错误" : direct.error.left(36)));
+    const QString proxyTxt = proxy.ok ? ("加速稳定值：" + formatSpeed(proxy.bytesPerSec))
+                                      : ("加速失败：" + (proxy.error.isEmpty() ? "未知错误" : proxy.error.left(36)));
+    QString route = "direct";
+    QString verdict;
+    QString meta;
+    bool good = false;
+
+    if (direct.ok && proxy.ok) {
+        const double ratio = proxy.bytesPerSec / direct.bytesPerSec;
+        const double shownRatio = qRound(ratio * 100.0) / 100.0;
+        /* 长期稳定判定：不仅中位数要更快，3 轮里至少 2 轮得真实下载成功，避免靠偶发一轮虚高 */
+        const bool proxyStable = proxy.roundsOk >= 2;
+        good = shownRatio > 1.0 && proxyStable;
+        route = good ? "node" : "direct";
+        if (good) {
+            const double gain = qMax(0.0, (ratio - 1.0) * 100.0);
+            verdict = QString("▲ 加速有效  提升 %1 ×").arg(shownRatio, 0, 'f', 2);
+            meta = QString("3 轮 × 5 秒中位数 · 提升 %1% · 加速成功 %2/%3 轮 · 首字节 %4/%5 ms · 已应用：节点加速")
+                    .arg(gain, 0, 'f', 1)
+                    .arg(proxy.roundsOk).arg(proxy.roundsTotal)
+                    .arg(direct.firstByteMs >= 0 ? QString::number(direct.firstByteMs) : "—",
+                         proxy.firstByteMs >= 0 ? QString::number(proxy.firstByteMs) : "—");
+        } else if (shownRatio > 1.0 && !proxyStable) {
+            verdict = QString("▼ 加速不稳定（仅 %1/%2 轮成功）").arg(proxy.roundsOk).arg(proxy.roundsTotal);
+            meta = "加速中位数虽高，但节点握手/下载成功轮次不足，长期不稳定；已应用：直连（保证不比不开慢）";
+        } else {
+            const double loss = qMax(0.0, (1.0 - ratio) * 100.0);
+            verdict = QString("▼ 加速未提升  %1 ×").arg(shownRatio, 0, 'f', 2);
+            meta = QString("3 轮 × 5 秒中位数 · 慢 %1% · 加速成功 %2/%3 轮 · 已应用：直连（保证不比不开慢）")
+                    .arg(loss, 0, 'f', 1).arg(proxy.roundsOk).arg(proxy.roundsTotal);
+        }
+        testLog(QString("%1 最终结果: %2 | 直连 %3(%4/%5 轮) | 加速 %6(%7/%8 轮) | 提升倍数 %9 × -> 应用路线: %10")
+                .arg(siteDisplayName(site), good ? "绿色/加速有效(稳定)" : "红色/未提升或不稳定",
+                     formatSpeed(direct.bytesPerSec)).arg(direct.roundsOk).arg(direct.roundsTotal)
+                .arg(formatSpeed(proxy.bytesPerSec)).arg(proxy.roundsOk).arg(proxy.roundsTotal)
+                .arg(shownRatio, 0, 'f', 2).arg(route == "node" ? "节点" : "直连"));
+    } else if (!direct.ok && proxy.ok) {
+        good = proxy.roundsOk >= 2;
+        route = good ? "node" : "direct";
+        verdict = good ? "▲ 加速可用（直连失败）" : "▼ 加速不稳定（直连失败）";
+        meta = QString("3 轮 × 5 秒中位数 · 加速成功 %1/%2 轮 · 首字节 %3 ms · 已应用：%4")
+                .arg(proxy.roundsOk).arg(proxy.roundsTotal)
+                .arg(proxy.firstByteMs >= 0 ? QString::number(proxy.firstByteMs) : "—",
+                     good ? "节点加速" : "直连（节点不稳定）");
+        testLog(QString("%1 最终结果: %2 | 加速 %3(%4/%5 轮) -> 应用路线: %6")
+                .arg(siteDisplayName(site), good ? "绿色/加速可用（直连失败）" : "红色/加速不稳定（直连失败）",
+                     formatSpeed(proxy.bytesPerSec)).arg(proxy.roundsOk).arg(proxy.roundsTotal)
+                .arg(route == "node" ? "节点" : "直连"));
+    } else {
+        good = false;
+        route = "direct";
+        verdict = "✕ 测速失败";
+        meta = "直连与加速均未稳定下载成功；已应用：直连，请检查测速文件与网络";
+        testLog(QString("%1 最终结果: 红色/测速失败 | 直连: %2 | 加速: %3")
+                .arg(siteDisplayName(site), direct.ok ? formatSpeed(direct.bytesPerSec) : direct.error,
+                     proxy.ok ? formatSpeed(proxy.bytesPerSec) : proxy.error));
     }
 
-    if (m_directKBps > 0 && m_proxyKBps > 0) {
-        double ratio = m_proxyKBps / m_directKBps;
-        double shownRatio = qRound(ratio * 100.0) / 100.0;
-        const bool up = shownRatio >= 1.0;
-        const QString color = up ? "#059669" : "#dc2626";
-        m_ratioLabel->setText(QString("%1 %2 ×").arg(up ? "▲" : "▼").arg(shownRatio, 0, 'f', 2));
-        m_ratioLabel->setStyleSheet(QString("font-size: 21px; font-weight: 800; color: %1;").arg(color));
-        testLog(QString("加速提升倍数: %1 ×（加速 %2 KB/s ÷ 直连 %3 KB/s）")
-                .arg(shownRatio, 0, 'f', 2).arg(m_proxyKBps, 0, 'f', 1).arg(m_directKBps, 0, 'f', 1));
+    updateSitePanel(site, good ? "good" : "bad", verdict, directTxt, proxyTxt, meta);
+
+    if (site == "nintendo") {
+        m_cfg.nintendoRoute = route;
+        appendLog(QString("任天堂智能选路: %1（直连 %2 / 加速 %3）")
+                  .arg(route == "node" ? "节点加速" : "直连")
+                  .arg(direct.ok ? formatSpeed(direct.bytesPerSec) : "失败",
+                       proxy.ok ? formatSpeed(proxy.bytesPerSec) : "失败"));
+    } else if (site == "github") {
+        m_cfg.githubRoute = route;
+        appendLog(QString("GitHub 智能选路: %1（直连 %2 / 加速 %3）")
+                  .arg(route == "node" ? "节点加速" : "直连")
+                  .arg(direct.ok ? formatSpeed(direct.bytesPerSec) : "失败",
+                       proxy.ok ? formatSpeed(proxy.bytesPerSec) : "失败"));
     }
+    applyRoutesToProxy();
+    m_proxy->clearSiteOverrides();
+    m_cfg.save(m_cfgPath);
 }
 
 void Dialog::onTestAllFinished()
 {
     cleanupSpeedTestArtifacts();
+    m_proxy->clearSiteOverrides();
     m_speedBtn->setEnabled(true);
     m_speedProgress->setRange(0, 100);
     m_speedProgress->setValue(100);
-    if (m_directKBps > 0 && m_proxyKBps > 0) {
-        double ratio = m_proxyKBps / m_directKBps;
-        double shownRatio = qRound(ratio * 100.0) / 100.0;
-        const bool up = shownRatio >= 1.0;
-        if (up) {
-            double gainPct = qMax(0.0, (ratio - 1.0) * 100.0);
-            m_ratioLabel->setText(QString("▲ %1 ×").arg(shownRatio, 0, 'f', 2));
-            m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #059669;");
-            m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #059669;");
-            setResultBanner("good",
-                            QString("▲ 加速有效   提升 %1 ×").arg(shownRatio, 0, 'f', 2),
-                            QString("加速 %1 KB/s · 直连 %2 KB/s · 速度提升 %3%")
-                                .arg(m_proxyKBps, 0, 'f', 1)
-                                .arg(m_directKBps, 0, 'f', 1)
-                                .arg(gainPct, 0, 'f', 1));
-            m_speedStatus->setText(QString("测速完成：绿色表示加速有效，加速为直连的 %1 ×（提升 %2%）。")
-                                   .arg(shownRatio, 0, 'f', 2).arg(gainPct, 0, 'f', 1));
-            testLog(QString("最终结果：绿色 / 加速有效 / 提升 %1 ×").arg(shownRatio, 0, 'f', 2));
-        } else {
-            double lossPct = qMax(0.0, (1.0 - ratio) * 100.0);
-            m_ratioLabel->setText(QString("▼ %1 ×").arg(shownRatio, 0, 'f', 2));
-            m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #dc2626;");
-            m_proxySpeedLabel->setStyleSheet("font-size: 18px; font-weight: 700; color: #dc2626;");
-            setResultBanner("bad",
-                            QString("▼ 加速未提升   %1 ×").arg(shownRatio, 0, 'f', 2),
-                            QString("加速 %1 KB/s · 直连 %2 KB/s · 反而慢 %3%")
-                                .arg(m_proxyKBps, 0, 'f', 1)
-                                .arg(m_directKBps, 0, 'f', 1)
-                                .arg(lossPct, 0, 'f', 1));
-            m_speedStatus->setText(QString("测速完成：红色表示加速未带来提升，加速为直连的 %1 ×（慢 %2%）。")
-                                   .arg(shownRatio, 0, 'f', 2).arg(lossPct, 0, 'f', 1));
-            testLog(QString("最终结果：红色 / 加速未提升 / %1 ×").arg(shownRatio, 0, 'f', 2));
-        }
-    } else {
-        m_ratioLabel->setText("—");
-        m_ratioLabel->setStyleSheet("font-size: 21px; font-weight: 800; color: #b91c1c;");
-        setResultBanner("bad", "✕ 测速失败", "直连或加速阶段没有成功下载数据，无法计算提升倍数；请查看下方日志中的失败原因。");
-        m_speedStatus->setText("测速完成，但至少一个阶段失败；请查看下方日志和当前 URL / 节点状态。");
-        testLog("最终结果：红色 / 测速失败");
-    }
+    m_speedStatus->setText("全部测速完成：绿色/红色为 3 轮稳定值中位数的真实对比；已自动应用更快的线路（节点或直连）。");
+    testLog("=== 任天堂 + GitHub 长期稳定测速全部完成，已应用智能选路 ===");
     cleanupSpeedTestArtifacts();
-    appendLog("测速完成");
+    appendLog("V7 长期稳定测速完成，智能选路已保存");
 }
 
 /* ============================ 日志与 CSV ============================ */

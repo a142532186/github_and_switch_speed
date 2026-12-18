@@ -68,9 +68,12 @@ private slots:
     void onRestoreDefaultDomains();
 
     void onStartSpeedTest();
-    void onTestPhaseStarted(const QString &phase, const QString &desc);
-    void onTestPhaseFinished(const QString &phase, const SpeedTester::Result &r);
-    void onTestProgress(qint64 bytes, int elapsedMs, bool firstByte);
+    void onTestSiteStarted(const QString &site, const QString &name, const QString &url);
+    void onTestPhaseStarted(const QString &site, const QString &phase, int round, int rounds, const QString &desc);
+    void onTestPhaseFinished(const QString &site, const QString &phase, const SpeedTester::Result &r);
+    void onTestProgress(const QString &site, const QString &phase, int round, int rounds,
+                        qint64 roundBytes, qint64 phaseBytes, int elapsedMs, bool firstByte);
+    void onTestSiteFinished(const QString &site, const SpeedTester::Result &direct, const SpeedTester::Result &proxy);
     void onTestAllFinished();
 
     void onSaveLog();
@@ -106,8 +109,10 @@ private:
     QString activeNodeName() const;
     void updateModeHint();
     void testLog(const QString &msg);
-    void setResultBanner(const QString &state, const QString &title, const QString &detail);
     void cleanupSpeedTestArtifacts();
+    void updateSitePanel(const QString &site, const QString &state, const QString &verdict,
+                         const QString &directText, const QString &proxyText, const QString &meta);
+    void applyRoutesToProxy();
 
     /* 配置与状态 */
     AppConfig m_cfg;
@@ -128,7 +133,6 @@ private:
     QLabel *m_badge = nullptr;
     QLabel *m_portHint = nullptr;
     QLabel *m_modeHint = nullptr;
-    QString m_testPhase;
 
     /* KPI 卡片 */
     QLabel *m_kpiNode = nullptr;
@@ -166,21 +170,24 @@ private:
 
     QPlainTextEdit *m_domainEdit = nullptr;
 
-    QLineEdit *m_speedUrlEdit = nullptr;
+    QLineEdit *m_nintendoUrlEdit = nullptr;
+    QLineEdit *m_githubUrlEdit = nullptr;
     QPushButton *m_speedBtn = nullptr;
     QProgressBar *m_speedProgress = nullptr;
     QLabel *m_speedStatus = nullptr;
-    QLabel *m_directSpeedLabel = nullptr;
-    QLabel *m_directTtfbLabel = nullptr;
-    QLabel *m_proxySpeedLabel = nullptr;
-    QLabel *m_proxyTtfbLabel = nullptr;
-    QLabel *m_ratioLabel = nullptr;
-    QFrame *m_resultFrame = nullptr;
-    QLabel *m_resultTitle = nullptr;
-    QLabel *m_resultDetail = nullptr;
     QPlainTextEdit *m_speedLog = nullptr;
-    double m_directKBps = -1.0;
-    double m_proxyKBps = -1.0;
+    QFrame *m_ntPanel = nullptr;
+    QLabel *m_ntVerdict = nullptr;
+    QLabel *m_ntDirect = nullptr;
+    QLabel *m_ntProxy = nullptr;
+    QLabel *m_ntMeta = nullptr;
+    QFrame *m_ghPanel = nullptr;
+    QLabel *m_ghVerdict = nullptr;
+    QLabel *m_ghDirect = nullptr;
+    QLabel *m_ghProxy = nullptr;
+    QLabel *m_ghMeta = nullptr;
+    QString m_testSite;
+    QString m_testPhase;
 
     QPlainTextEdit *m_logEdit = nullptr;
 

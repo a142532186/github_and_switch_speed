@@ -36,6 +36,27 @@ void ProxyServer::setDomains(const QStringList &domains)
     m_domains = domains;
 }
 
+void ProxyServer::setSiteRoute(const QString &site, const QString &mode)
+{
+    if (mode == "node" || mode == "direct" || mode == "auto")
+        m_siteRoutes.insert(site, mode);
+    else
+        m_siteRoutes.remove(site);
+}
+
+void ProxyServer::setSiteOverride(const QString &site, const QString &mode)
+{
+    if (mode.isEmpty())
+        m_siteOverrides.remove(site);
+    else
+        m_siteOverrides.insert(site, mode);
+}
+
+void ProxyServer::clearSiteOverrides()
+{
+    m_siteOverrides.clear();
+}
+
 bool ProxyServer::start(quint16 port, QString *error)
 {
     stop();
@@ -194,9 +215,20 @@ void ProxyServer::parseHeader(int id)
         return;
     }
 
-    /* 任天堂香港官网专用优化：绕过单节点假连通/抖动，节点与直连双路竞速。
-     * GitHub 等其它站点仍沿用原来的节点优先 + 故障切换逻辑。 */
-    if (c->type == "CONNECT" && isNintendoHost(c->host)) {
+    const QString siteKey = siteKeyForHost(c->host);
+    QString route = m_siteOverrides.value(siteKey);
+    if (route.isEmpty())
+        route = m_siteRoutes.value(siteKey, QStringLiteral("auto"));
+
+    /* V7 智能选路：
+     * - direct：已测出直连更稳/更快，直接走直连，不绕节点；
+     * - node：已测出节点更快，优先节点（带重试与直连兜底）；
+     * - auto：尚未测速时，任天堂用节点+直连竞速，其它站点节点优先。 */
+    if (route == "direct") {
+        connectDirect(id);
+        return;
+    }
+    if (c->type == "CONNECT" && isNintendoHost(c->host) && route == "auto") {
         startNintendoRace(id);
         return;
     }
@@ -269,13 +301,13 @@ void ProxyServer::connectViaNode(int id, int nodeIndex)
             m_activeIndex = next;
             emit failover(next, nextName, QString("节点 %1 连接失败: %2").arg(nodeName, reason));
             connectViaNode(id, next);
-        } else if (cc->retries < 1) {
-            /* 单节点偶发抖动时对同一节点重试，避免整个请求直接失败 */
+        } else if (cc->retries < 2) {
+            /* 单节点偶发抖动时对同一节点重试（最多 3 次），提高节点路径成功率 */
             ++cc->retries;
             cc->triedNodes.clear();
-            emit logMessage(QString("节点 %1 握手失败(%2)，第 %3 次重试")
-                            .arg(nodeName, reason).arg(cc->retries));
-            QTimer::singleShot(150, this, [this, id]() {
+            emit logMessage(QString("节点 %1 握手失败(%2)，第 %3/3 次尝试")
+                            .arg(nodeName, reason).arg(cc->retries + 1));
+            QTimer::singleShot(120, this, [this, id]() {
                 Conn *c2 = m_conns.value(id);
                 if (!c2)
                     return;
@@ -286,8 +318,12 @@ void ProxyServer::connectViaNode(int id, int nodeIndex)
                     closeConn(id, true, "没有可用节点");
             });
         } else {
-            /* 只要客户端还没收到任何远端字节，都可以透明切到直连并重放已缓存的数据 */
-            if (!cc->gotUpData) {
+            const bool strictNode = (m_siteOverrides.value(siteKeyForHost(cc->host)) == "node");
+            if (strictNode) {
+                /* 测速时强制走节点：节点失败就如实记为失败，不偷偷回落直连虚增加速成绩 */
+                closeConn(id, true, QString("节点 %1 连接失败: %2").arg(nodeName, reason));
+            } else if (!cc->gotUpData) {
+                /* 只要客户端还没收到任何远端字节，都可以透明切到直连并重放已缓存的数据 */
                 emit logMessage(QString("节点 %1 多次握手失败，切换直连: %2").arg(nodeName, cc->host));
                 connectDirect(id);
             } else {
@@ -437,7 +473,7 @@ void ProxyServer::armResponseTimer(int id)
     if (!c)
         return;
     const quint64 gen = ++c->respGen;
-    QTimer::singleShot(1000, this, [this, id, gen]() { onResponseTimeout(id, gen); });
+    QTimer::singleShot(1500, this, [this, id, gen]() { onResponseTimeout(id, gen); });
 }
 
 void ProxyServer::onResponseTimeout(int id, quint64 gen)
@@ -466,10 +502,14 @@ void ProxyServer::onResponseTimeout(int id, quint64 gen)
         c->triedNodes.clear();
         int ni = pickNode(c);
         if (ni >= 0) {
-            emit logMessage(QString("节点隧道 1 秒无回包，重试 %1/2: %2").arg(c->tunnelRetries).arg(c->host));
+            emit logMessage(QString("节点隧道无回包，重试 %1/2: %2").arg(c->tunnelRetries).arg(c->host));
             connectViaNode(id, ni);
             return;
         }
+    }
+    if (m_siteOverrides.value(siteKeyForHost(c->host)) == "node") {
+        closeConn(id, true, "节点隧道多次无回包");
+        return;
     }
     emit logMessage(QString("节点隧道多次无回包，切换直连: %1").arg(c->host));
     connectDirect(id);
@@ -503,6 +543,10 @@ void ProxyServer::onUpstreamDisconnected(int id)
                 return;
             }
         }
+        if (m_siteOverrides.value(siteKeyForHost(c->host)) == "node") {
+            closeConn(id, true, "节点隧道多次断开");
+            return;
+        }
         emit logMessage(QString("节点隧道多次断开，切换直连: %1").arg(c->host));
         connectDirect(id);
         return;
@@ -527,6 +571,31 @@ bool ProxyServer::isNintendoHost(const QString &host) const
             return true;
     }
     return false;
+}
+
+bool ProxyServer::isGithubHost(const QString &host) const
+{
+    QString h = host.trimmed().toLower();
+    while (h.endsWith('.'))
+        h.chop(1);
+    static const char *const suffixes[] = {
+        "github.com", "githubusercontent.com", "githubassets.com", "github.io"
+    };
+    for (const char *suf : suffixes) {
+        QString d = QString::fromLatin1(suf);
+        if (h == d || h.endsWith("." + d))
+            return true;
+    }
+    return false;
+}
+
+QString ProxyServer::siteKeyForHost(const QString &host) const
+{
+    if (isNintendoHost(host))
+        return QStringLiteral("nintendo");
+    if (isGithubHost(host))
+        return QStringLiteral("github");
+    return QStringLiteral("default");
 }
 
 void ProxyServer::startNintendoRace(int id)
@@ -569,9 +638,9 @@ void ProxyServer::startNintendoRace(int id)
 
     startRaceNode(id, nodeIdx, round);
 
-    /* 给节点 900ms 先发优势；若节点正常通常已在这段时间内回包，避免直连抢跑后拖慢整条连接。
-     * 若节点提前失败，会在 failed 分支里立即启动直连。 */
-    QTimer::singleShot(900, this, [this, id, round]() {
+    /* 仅给节点 150ms 先发优势；真正选路由测速结果（稳定吞吐中位数）决定，
+     * 未测速时避免节点仅凭低延迟抢先、却以较低持续速度拖慢整条连接。 */
+    QTimer::singleShot(150, this, [this, id, round]() {
         Conn *cc = m_conns.value(id);
         if (!cc || !cc->raceMode || cc->raceDecided || cc->raceRound != round)
             return;

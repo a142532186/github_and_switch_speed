@@ -43,6 +43,9 @@ public:
     void setActiveIndex(int index);
     int activeIndex() const { return m_activeIndex; }
     void setDomains(const QStringList &domains);
+    void setSiteRoute(const QString &site, const QString &mode);      // auto | node | direct
+    void setSiteOverride(const QString &site, const QString &mode);  // 测速期间临时覆盖
+    void clearSiteOverrides();
 
     bool start(quint16 port, QString *error = nullptr);
     void stop();
@@ -115,6 +118,8 @@ private:
     int pickNode(Conn *c);
     bool domainMatched(const QString &host) const;
     bool isNintendoHost(const QString &host) const;
+    bool isGithubHost(const QString &host) const;
+    QString siteKeyForHost(const QString &host) const;
 
     /* 任天堂站点专用：节点与直连同时建链，谁先返回上游字节谁生效 */
     void startNintendoRace(int id);
@@ -134,6 +139,8 @@ private:
     QList<Node> m_nodes;
     int m_activeIndex = 0;
     QStringList m_domains;
+    QMap<QString, QString> m_siteRoutes;     // nintendo/github -> auto|node|direct
+    QMap<QString, QString> m_siteOverrides;  // 测速期间临时强制路线
     QMap<int, Conn *> m_conns;
     quint64 m_bytesUp = 0;
     quint64 m_bytesDown = 0;
